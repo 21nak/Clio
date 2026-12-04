@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="Assets/AppIcon-1024.png" width="112" height="112" alt="Clio App Icon" />
+  <img src="Assets/logo.png" width="120" height="120" alt="Clio App Icon" />
 </p>
 
 <h1 align="center">Clio</h1>
@@ -9,7 +9,9 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong>
+  <a href="https://github.com/21nak/Clio/releases/latest"><strong>下载最新版本</strong></a> ·
+  <a href="README.md">English</a> ·
+  <strong>简体中文</strong>
 </p>
 
 > **Clio**（取名自希腊神话中的记忆女神）将你的剪贴板历史、图片、链接、文件、色值与永久看板收纳在屏幕底部的磨砂玻璃横向卡片台中，键盘优先、随唤随贴。
@@ -45,7 +47,16 @@
 | `⌘⌫` | 删除卡片（在看板视图中为移出当前看板） |
 | `Esc` | 依次关闭 Quick Look → 清空搜索 → 收起卡片台 |
 
-## 编译与运行（macOS 14.0+）
+## 直接下载安装（macOS 14.0+，Apple Silicon）
+
+前往 **[GitHub Releases](https://github.com/21nak/Clio/releases/latest)** 下载最新的 `.dmg` 或 `.zip`，将 **Clio.app** 拖入 `/Applications`，首次打开前在终端执行一次以下命令移除未公证应用的隔离属性：
+
+```bash
+xattr -cr /Applications/Clio.app
+open /Applications/Clio.app
+```
+
+## 从源码编译
 
 无需安装完整版 Xcode，仅需 Swift Command Line Tools（Swift 6.0+）即可构建：
 

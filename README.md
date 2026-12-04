@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="Assets/AppIcon-1024.png" width="112" height="112" alt="Clio App Icon" />
+  <img src="Assets/logo.png" width="120" height="120" alt="Clio App Icon" />
 </p>
 
 <h1 align="center">Clio</h1>
@@ -9,7 +9,9 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+  <a href="https://github.com/21nak/Clio/releases/latest"><strong>Download Latest Release</strong></a> ·
+  <strong>English</strong> ·
+  <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 > **Clio** (named after the Muse of Memory) keeps your clipboard history, images, links, files, colors, and permanent Pinboards in a fast, keyboard-first horizontal glass shelf at the bottom of your screen.
@@ -45,7 +47,16 @@
 | `⌘⌫` | Delete item (or remove from current Pinboard) |
 | `Esc` | Close Quick Look → Clear search → Hide shelf |
 
-## Build & Run (macOS 14.0+)
+## Download & Install (macOS 14.0+, Apple Silicon)
+
+Download the latest `.dmg` or `.zip` from **[GitHub Releases](https://github.com/21nak/Clio/releases/latest)**, drag **Clio.app** into `/Applications`, and run once in Terminal to remove the macOS quarantine flag for self-signed builds:
+
+```bash
+xattr -cr /Applications/Clio.app
+open /Applications/Clio.app
+```
+
+## Build from Source
 
 No full Xcode installation is required — Swift Command Line Tools (Swift 6.0+) is sufficient:
 
