@@ -23,6 +23,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
     public let privacyGuard: PrivacyGuard
     private let ocrService: (any OCRServiceProtocol)?
     private let linkService: (any LinkMetadataServiceProtocol)?
+    private let deduplicationPolicyProvider: @Sendable () -> DeduplicationPolicy
 
     private let pollQueue = DispatchQueue(label: "com.clio.pasteboard.poll", qos: .utility)
     private let ingestQueue = DispatchQueue(label: "com.clio.pasteboard.ingest", qos: .utility)
@@ -42,12 +43,14 @@ public final class PasteboardMonitor: @unchecked Sendable {
         storage: any ClipStorageProtocol,
         privacyGuard: PrivacyGuard = PrivacyGuard(),
         ocrService: (any OCRServiceProtocol)? = nil,
-        linkService: (any LinkMetadataServiceProtocol)? = nil
+        linkService: (any LinkMetadataServiceProtocol)? = nil,
+        deduplicationPolicyProvider: @escaping @Sendable () -> DeduplicationPolicy = { .default }
     ) {
         self.storage = storage
         self.privacyGuard = privacyGuard
         self.ocrService = ocrService
         self.linkService = linkService
+        self.deduplicationPolicyProvider = deduplicationPolicyProvider
         self.state = OSAllocatedUnfairLock(
             initialState: MonitorState(lastChangeCount: NSPasteboard.general.changeCount)
         )
@@ -249,6 +252,12 @@ public final class PasteboardMonitor: @unchecked Sendable {
             sourceAccentHex: accentHex
         )
 
+        let policy = deduplicationPolicyProvider()
+        var previewMeta = classification.previewMeta
+        if classification.contentType == .image, let imageData {
+            previewMeta.imagePixelHash = ImagePixelHasher.pixelHash(from: imageData)
+        }
+
         let contentHash = computeContentHash(
             contentType: classification.contentType,
             plainText: classification.plainText,
@@ -257,21 +266,33 @@ public final class PasteboardMonitor: @unchecked Sendable {
             representations: representations
         )
 
+        let dedupKey = DeduplicationFingerprint.computeKey(
+            contentType: classification.contentType,
+            plainText: classification.plainText,
+            previewMeta: previewMeta,
+            filePaths: fileURLs.map(\.path),
+            imagePixelHash: previewMeta.imagePixelHash,
+            fallbackHash: contentHash,
+            fallbackData: imageData ?? representations.first?.data,
+            policy: policy
+        )
+
         let payload = NewClipPayload(
             contentHash: contentHash,
+            dedupKey: dedupKey,
             contentType: classification.contentType,
             title: classification.title,
             plainText: classification.plainText,
             sourceBundleID: bundleID,
             sourceAppName: appName,
-            previewMeta: classification.previewMeta,
+            previewMeta: previewMeta,
             representations: representations,
             imageDataForThumbnail: classification.contentType == .image ? imageData : nil,
             timestamp: timestamp
         )
 
         do {
-            let result = try storage.upsertClip(payload)
+            let result = try storage.upsertClip(payload, policy: policy)
             onClipCaptured?(result)
 
             if !result.wasDeduplicated {

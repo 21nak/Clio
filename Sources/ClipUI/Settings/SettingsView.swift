@@ -34,6 +34,19 @@ final class SettingsViewModel: ObservableObject {
     @Published var stats: StorageStats? = nil
     @Published var statusMessage: String? = nil
 
+    // Deduplication state
+    @Published var dedupStrategy: DeduplicationStrategy
+    @Published var dedupScope: DeduplicationScope
+    @Published var mergeAcrossTextFormats: Bool
+    @Published var ignoreWhitespaceDifferences: Bool
+    @Published var normalizeURLsAndColors: Bool
+    @Published var deduplicateImagesByPixels: Bool
+    @Published var keepRicherFormatOnMerge: Bool
+    @Published var dedupStats: DeduplicationStats? = nil
+    @Published var duplicateScanReport: DuplicateScanReport? = nil
+    @Published var isScanningDuplicates: Bool = false
+    @Published var dedupStatusMessage: String? = nil
+
     init(
         settingsStore: SettingsStore,
         storage: any ClipStorageProtocol,
@@ -51,9 +64,17 @@ final class SettingsViewModel: ObservableObject {
         self.hideFromScreenCapture = s.hideFromScreenCapture
         self.ignoredBundleIDs = s.ignoredBundleIDs.sorted()
         self.toggleShelfHotKey = s.toggleShelfHotKey
+        self.dedupStrategy = s.deduplicationPolicy.strategy
+        self.dedupScope = s.deduplicationPolicy.scope
+        self.mergeAcrossTextFormats = s.deduplicationPolicy.mergeAcrossTextFormats
+        self.ignoreWhitespaceDifferences = s.deduplicationPolicy.ignoreWhitespaceDifferences
+        self.normalizeURLsAndColors = s.deduplicationPolicy.normalizeURLsAndColors
+        self.deduplicateImagesByPixels = s.deduplicationPolicy.deduplicateImagesByPixels
+        self.keepRicherFormatOnMerge = s.deduplicationPolicy.keepRicherFormatOnMerge
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
         self.isAccessibilityTrusted = PasteExecutor.isAccessibilityTrusted(prompt: false)
         refreshStats()
+        refreshDeduplicationState()
     }
 
     func saveGeneralSettings() {
@@ -261,10 +282,103 @@ final class SettingsViewModel: ObservableObject {
         do {
             let report = try storage.importBackup(from: url)
             refreshStats()
+            refreshDeduplicationState()
             onDataChanged()
             statusMessage = "导入完成：新增 \(report.importedItems) 条记录、\(report.importedPinboards) 个看板"
         } catch {
             statusMessage = "导入失败：\(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Deduplication Actions
+
+    var currentDeduplicationPolicy: DeduplicationPolicy {
+        DeduplicationPolicy(
+            strategy: dedupStrategy,
+            scope: dedupScope,
+            mergeAcrossTextFormats: mergeAcrossTextFormats,
+            ignoreWhitespaceDifferences: ignoreWhitespaceDifferences,
+            normalizeURLsAndColors: normalizeURLsAndColors,
+            deduplicateImagesByPixels: deduplicateImagesByPixels,
+            keepRicherFormatOnMerge: keepRicherFormatOnMerge
+        )
+    }
+
+    func saveDeduplicationSettings() {
+        let policy = currentDeduplicationPolicy
+        settingsStore.update { s in
+            s.deduplicationPolicy = policy
+        }
+        scanHistoricalDuplicates()
+    }
+
+    func resetDefaultDeduplicationPolicy() {
+        let def = DeduplicationPolicy.default
+        dedupStrategy = def.strategy
+        dedupScope = def.scope
+        mergeAcrossTextFormats = def.mergeAcrossTextFormats
+        ignoreWhitespaceDifferences = def.ignoreWhitespaceDifferences
+        normalizeURLsAndColors = def.normalizeURLsAndColors
+        deduplicateImagesByPixels = def.deduplicateImagesByPixels
+        keepRicherFormatOnMerge = def.keepRicherFormatOnMerge
+        saveDeduplicationSettings()
+        dedupStatusMessage = "已恢复默认去重策略与匹配规则"
+    }
+
+    func refreshDeduplicationState() {
+        dedupStats = try? storage.deduplicationStats()
+        scanHistoricalDuplicates()
+    }
+
+    func scanHistoricalDuplicates() {
+        let policy = currentDeduplicationPolicy
+        let storageRef = self.storage
+        isScanningDuplicates = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let report = try? storageRef.scanDuplicates(policy: policy)
+            let stats = try? storageRef.deduplicationStats()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isScanningDuplicates = false
+                self.duplicateScanReport = report
+                self.dedupStats = stats
+            }
+        }
+    }
+
+    func mergeSingleDuplicateGroup(_ group: DuplicateGroup) {
+        do {
+            let report = try storage.mergeDuplicateGroups([group], keepRicherFormat: keepRicherFormatOnMerge)
+            refreshStats()
+            refreshDeduplicationState()
+            onDataChanged()
+            let bytesStr = ByteCountFormatter.string(fromByteCount: report.reclaimedBytes, countStyle: .file)
+            dedupStatusMessage = "已合并 1 组重复内容，清理 \(report.removedItemCount) 条冗余记录（释放约 \(bytesStr)）"
+        } catch {
+            dedupStatusMessage = "合并失败：\(error.localizedDescription)"
+        }
+    }
+
+    func mergeAllDuplicates() {
+        guard let report = duplicateScanReport, !report.groups.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = "合并全部 \(report.groups.count) 组历史重复记录？"
+        let bytesStr = ByteCountFormatter.string(fromByteCount: report.totalReclaimableBytes, countStyle: .file)
+        alert.informativeText = "将清理 \(report.totalDuplicateItemCount) 条冗余条目（预计释放 \(bytesStr)）。系统会自动保留最新复制时间、合并所有 Pinboard 看板归属、自定义标题与 OCR 文本，不会丢失置顶内容。"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "立即合并")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        do {
+            let cleanup = try storage.mergeDuplicateGroups(report.groups, keepRicherFormat: keepRicherFormatOnMerge)
+            refreshStats()
+            refreshDeduplicationState()
+            onDataChanged()
+            let reclaimedStr = ByteCountFormatter.string(fromByteCount: cleanup.reclaimedBytes, countStyle: .file)
+            dedupStatusMessage = "合并完成：处理 \(cleanup.mergedGroupCount) 组、清理 \(cleanup.removedItemCount) 条冗余记录、保留 \(cleanup.preservedPinboardLinks) 条看板归属（释放约 \(reclaimedStr)）"
+        } catch {
+            dedupStatusMessage = "合并失败：\(error.localizedDescription)"
         }
     }
 }
@@ -273,6 +387,7 @@ final class SettingsViewModel: ObservableObject {
 
 enum SettingsTab: String, CaseIterable, Identifiable {
     case general
+    case deduplication
     case shortcuts
     case privacy
     case storage
@@ -282,6 +397,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .general: return "通用"
+        case .deduplication: return "去重"
         case .shortcuts: return "快捷键"
         case .privacy: return "隐私"
         case .storage: return "存储"
@@ -291,6 +407,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .general: return "gearshape.fill"
+        case .deduplication: return "square.stack.3d.down.right.fill"
         case .shortcuts: return "command"
         case .privacy: return "hand.raised.fill"
         case .storage: return "internaldrive.fill"
@@ -300,6 +417,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var accent: Color {
         switch self {
         case .general: return Color(red: 0.18, green: 0.42, blue: 0.90)
+        case .deduplication: return Color(red: 0.05, green: 0.65, blue: 0.91)
         case .shortcuts: return Color(red: 0.49, green: 0.23, blue: 0.93)
         case .privacy: return Color(red: 0.09, green: 0.64, blue: 0.29)
         case .storage: return Color(red: 0.98, green: 0.45, blue: 0.09)
@@ -485,6 +603,8 @@ struct SettingsView: View {
                         switch viewModel.selectedTab {
                         case .general:
                             generalTab
+                        case .deduplication:
+                            deduplicationTab
                         case .shortcuts:
                             shortcutsTab
                         case .privacy:
@@ -498,7 +618,14 @@ struct SettingsView: View {
                 .animation(.easeOut(duration: 0.16), value: viewModel.selectedTab)
             }
         }
-        .frame(width: 640, height: 500)
+        .frame(width: 680, height: 540)
+        .onChange(of: viewModel.selectedTab) { _, newTab in
+            if newTab == .deduplication {
+                viewModel.refreshDeduplicationState()
+            } else if newTab == .storage {
+                viewModel.refreshStats()
+            }
+        }
     }
 
     // MARK: Header Bar
@@ -666,6 +793,271 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+        }
+    }
+
+    // MARK: 1.5 Deduplication Tab
+
+    private var deduplicationTab: some View {
+        let isEnabled = viewModel.dedupStrategy != .disabled
+        let groupCount = viewModel.duplicateScanReport?.groups.count ?? 0
+        let dupItemCount = viewModel.duplicateScanReport?.totalDuplicateItemCount ?? 0
+        let reclaimBytes = viewModel.duplicateScanReport?.totalReclaimableBytes ?? 0
+
+        return VStack(spacing: 14) {
+            // Top 3 deduplication metric tiles
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                statTile(
+                    title: "累计拦截重复",
+                    value: "\(viewModel.dedupStats?.totalDeduplicatedHits ?? 0) 次",
+                    icon: "checkmark.shield.fill",
+                    color: Color(red: 0.09, green: 0.64, blue: 0.29)
+                )
+                statTile(
+                    title: "历史重复组",
+                    value: viewModel.isScanningDuplicates ? "扫描中…" : "\(groupCount) 组",
+                    icon: "square.stack.3d.down.right.fill",
+                    color: Color(red: 0.05, green: 0.65, blue: 0.91)
+                )
+                statTile(
+                    title: "可清理冗余",
+                    value: dupItemCount > 0 ? "\(dupItemCount) 条 · \(formatBytes(reclaimBytes))" : "0 条",
+                    icon: "sparkles",
+                    color: Color(red: 0.98, green: 0.45, blue: 0.09)
+                )
+            }
+
+            SettingsCard(title: "实时去重策略", icon: "slider.horizontal.3", iconColor: Color(red: 0.05, green: 0.65, blue: 0.91)) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("发现重复内容时")
+                            .font(.system(size: 13, weight: .medium))
+                        Text(viewModel.dedupStrategy.summary)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker("", selection: $viewModel.dedupStrategy) {
+                        ForEach(DeduplicationStrategy.allCases, id: \.self) { strategy in
+                            Text(strategy.displayName).tag(strategy)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 170)
+                    .onChange(of: viewModel.dedupStrategy) { _, _ in viewModel.saveDeduplicationSettings() }
+                }
+
+                Divider().opacity(0.4)
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("去重比对范围")
+                            .font(.system(size: 13, weight: .medium))
+                        Text(viewModel.dedupScope.summary)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker("", selection: $viewModel.dedupScope) {
+                        ForEach(DeduplicationScope.allCases, id: \.self) { scope in
+                            Text(scope.displayName).tag(scope)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 170)
+                    .disabled(!isEnabled)
+                    .onChange(of: viewModel.dedupScope) { _, _ in viewModel.saveDeduplicationSettings() }
+                }
+                .opacity(isEnabled ? 1.0 : 0.5)
+            }
+
+            SettingsCard(title: "智能匹配规则", icon: "wand.and.stars", iconColor: Color(red: 0.49, green: 0.23, blue: 0.93)) {
+                dedupRuleToggle(
+                    title: "跨格式文本去重",
+                    subtitle: "同一段文字的纯文本、RTF、HTML、代码视为同一条目",
+                    isOn: $viewModel.mergeAcrossTextFormats
+                )
+                Divider().opacity(0.35)
+                dedupRuleToggle(
+                    title: "跨格式合并时保留更丰富格式",
+                    subtitle: "纯文本与富文本合并时自动保留带样式的 RTF / HTML 版本",
+                    isOn: $viewModel.keepRicherFormatOnMerge
+                )
+                .disabled(!viewModel.mergeAcrossTextFormats)
+                .opacity(viewModel.mergeAcrossTextFormats ? 1.0 : 0.5)
+                Divider().opacity(0.35)
+                dedupRuleToggle(
+                    title: "忽略首尾空白与换行符差异",
+                    subtitle: "自动归一化 \\r\\n 与首尾多余空格、空行",
+                    isOn: $viewModel.ignoreWhitespaceDifferences
+                )
+                Divider().opacity(0.35)
+                dedupRuleToggle(
+                    title: "URL 与色值语义归一化",
+                    subtitle: "如 #fff 与 #FFFFFF / rgb(255,255,255)、链接末尾斜杠视为相同",
+                    isOn: $viewModel.normalizeURLsAndColors
+                )
+                Divider().opacity(0.35)
+                dedupRuleToggle(
+                    title: "图片按像素内容去重",
+                    subtitle: "识别同一张图在 PNG / TIFF / JPEG 不同编码下的重复复制",
+                    isOn: $viewModel.deduplicateImagesByPixels
+                )
+
+                HStack {
+                    Spacer()
+                    Button("恢复默认规则") {
+                        viewModel.resetDefaultDeduplicationPolicy()
+                    }
+                    .font(.system(size: 11.5))
+                    .buttonStyle(.link)
+                }
+            }
+            .disabled(!isEnabled)
+            .opacity(isEnabled ? 1.0 : 0.55)
+
+            SettingsCard(title: "历史重复管理", icon: "tray.2.fill", iconColor: Color(red: 0.98, green: 0.45, blue: 0.09)) {
+                HStack(spacing: 10) {
+                    Text("按当前匹配规则扫描历史库中的重复条目，合并时自动保留 Pinboard 归属与 OCR/标题。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("重新扫描") {
+                        viewModel.scanHistoricalDuplicates()
+                    }
+                    .controlSize(.small)
+                    .disabled(viewModel.isScanningDuplicates)
+
+                    Button("一键合并全部") {
+                        viewModel.mergeAllDuplicates()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(groupCount == 0 || viewModel.isScanningDuplicates)
+                }
+
+                if viewModel.isScanningDuplicates {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在扫描历史记录…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 8)
+                } else if let groups = viewModel.duplicateScanReport?.groups, !groups.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(Array(groups.prefix(30).enumerated()), id: \.element.id) { idx, group in
+                            duplicateGroupRow(group)
+                            if idx < min(groups.count, 30) - 1 {
+                                Divider().opacity(0.35)
+                            }
+                        }
+                        if groups.count > 30 {
+                            Text("还有 \(groups.count - 30) 组重复记录，点击「一键合并全部」可一次处理。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 8)
+                        }
+                    }
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(colorScheme == .dark ? Color.black.opacity(0.20) : Color.black.opacity(0.03))
+                    )
+                } else {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text("当前历史库非常整洁，未发现符合当前规则的重复记录。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 6)
+                }
+            }
+
+            if let msg = viewModel.dedupStatusMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text(msg)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 6)
+            }
+        }
+    }
+
+    private func dedupRuleToggle(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .onChange(of: isOn.wrappedValue) { _, _ in viewModel.saveDeduplicationSettings() }
+        }
+    }
+
+    private func duplicateGroupRow(_ group: DuplicateGroup) -> some View {
+        let primary = group.primaryItem
+        let allTypes = Array(Set(([primary] + group.duplicateItems).map(\.contentType.displayName))).sorted()
+        let subtitle = "\(allTypes.joined(separator: " / ")) · 冗余 \(group.duplicateItems.count) 条 · 约 \(formatBytes(group.reclaimableBytes))"
+
+        return HStack(spacing: 10) {
+            Image(systemName: iconForContentType(primary.contentType))
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color(red: 0.05, green: 0.65, blue: 0.91))
+                .frame(width: 22, height: 22)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(primary.title)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            Text("共 \(group.totalCount) 条")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(
+                    Capsule()
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.05))
+                )
+
+            Button("合并") {
+                viewModel.mergeSingleDuplicateGroup(group)
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+    }
+
+    private func iconForContentType(_ type: ContentType) -> String {
+        switch type {
+        case .text: return "doc.text.fill"
+        case .rtf, .html: return "doc.richtext.fill"
+        case .code: return "chevron.left.forwardslash.chevron.right"
+        case .image: return "photo.fill"
+        case .link: return "link"
+        case .file: return "doc.fill"
+        case .color: return "paintpalette.fill"
         }
     }
 

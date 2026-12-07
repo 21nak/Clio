@@ -140,6 +140,7 @@ public struct HotKeyCombo: Codable, Sendable, Equatable {
 public struct ClioSettings: Codable, Sendable, Equatable {
     public var ignoredBundleIDs: Set<String>
     public var retentionPolicy: RetentionPolicy
+    public var deduplicationPolicy: DeduplicationPolicy
     public var moveToTopOnPaste: Bool
     public var pasteDelayMilliseconds: Int
     public var hideFromScreenCapture: Bool
@@ -160,6 +161,7 @@ public struct ClioSettings: Codable, Sendable, Equatable {
     public init(
         ignoredBundleIDs: Set<String> = ClioSettings.defaultIgnoredBundleIDs,
         retentionPolicy: RetentionPolicy = .default,
+        deduplicationPolicy: DeduplicationPolicy = .default,
         moveToTopOnPaste: Bool = true,
         pasteDelayMilliseconds: Int = 70,
         hideFromScreenCapture: Bool = true,
@@ -167,6 +169,7 @@ public struct ClioSettings: Codable, Sendable, Equatable {
     ) {
         self.ignoredBundleIDs = ignoredBundleIDs
         self.retentionPolicy = retentionPolicy
+        self.deduplicationPolicy = deduplicationPolicy
         self.moveToTopOnPaste = moveToTopOnPaste
         self.pasteDelayMilliseconds = pasteDelayMilliseconds
         self.hideFromScreenCapture = hideFromScreenCapture
@@ -177,6 +180,7 @@ public struct ClioSettings: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.ignoredBundleIDs = try c.decodeIfPresent(Set<String>.self, forKey: .ignoredBundleIDs) ?? Self.defaultIgnoredBundleIDs
         self.retentionPolicy = try c.decodeIfPresent(RetentionPolicy.self, forKey: .retentionPolicy) ?? .default
+        self.deduplicationPolicy = try c.decodeIfPresent(DeduplicationPolicy.self, forKey: .deduplicationPolicy) ?? .default
         self.moveToTopOnPaste = try c.decodeIfPresent(Bool.self, forKey: .moveToTopOnPaste) ?? true
         self.pasteDelayMilliseconds = try c.decodeIfPresent(Int.self, forKey: .pasteDelayMilliseconds) ?? 70
         self.hideFromScreenCapture = try c.decodeIfPresent(Bool.self, forKey: .hideFromScreenCapture) ?? true

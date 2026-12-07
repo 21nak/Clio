@@ -41,7 +41,7 @@ public final class SettingsWindowController {
         win.backgroundColor = .clear
         win.isOpaque = false
         win.isReleasedWhenClosed = false
-        win.setContentSize(NSSize(width: 640, height: 500))
+        win.setContentSize(NSSize(width: 680, height: 540))
         win.center()
         win.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)

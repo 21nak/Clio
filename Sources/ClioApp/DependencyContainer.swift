@@ -22,22 +22,28 @@ final class DependencyContainer {
 
     private var gcTimer: Timer?
     private var registeredHotKey: HotKeyCombo
+    private var activeDeduplicationPolicy: DeduplicationPolicy
 
     init() throws {
         self.settingsStore = SettingsStore()
         let initialSettings = settingsStore.current
         self.registeredHotKey = initialSettings.toggleShelfHotKey
+        self.activeDeduplicationPolicy = initialSettings.deduplicationPolicy
 
         self.storage = try DatabaseManager()
         self.privacyGuard = PrivacyGuard(ignoredBundleIDs: initialSettings.ignoredBundleIDs)
         self.ocrWorker = VisionOCRWorker(storage: storage)
         self.linkWorker = LinkMetadataWorker(storage: storage)
 
+        let storeRef = self.settingsStore
         self.monitor = PasteboardMonitor(
             storage: storage,
             privacyGuard: privacyGuard,
             ocrService: ocrWorker,
-            linkService: linkWorker
+            linkService: linkWorker,
+            deduplicationPolicyProvider: {
+                storeRef.current.deduplicationPolicy
+            }
         )
 
         self.pasteExecutor = PasteExecutor(
@@ -117,14 +123,23 @@ final class DependencyContainer {
 
         // Propagate live settings changes to services
         let executor = self.pasteExecutor
+        let storageRef = self.storage
         self.settingsStore.onChange = { [weak self, weak shelf] updated in
             guardEngine.setIgnoredBundleIDs(updated.ignoredBundleIDs)
             executor.pasteDelayMilliseconds = updated.pasteDelayMilliseconds
             executor.moveToTopOnPaste = updated.moveToTopOnPaste
             let newHotKey = updated.toggleShelfHotKey
+            let newDedupPolicy = updated.deduplicationPolicy
             Task { @MainActor in
                 shelf?.setHideFromScreenCapture(updated.hideFromScreenCapture)
-                guard let self, self.registeredHotKey != newHotKey else { return }
+                guard let self else { return }
+                if self.activeDeduplicationPolicy != newDedupPolicy {
+                    self.activeDeduplicationPolicy = newDedupPolicy
+                    DispatchQueue.global(qos: .utility).async {
+                        try? storageRef.rebuildDedupKeys(policy: newDedupPolicy)
+                    }
+                }
+                guard self.registeredHotKey != newHotKey else { return }
                 self.registeredHotKey = newHotKey
                 _ = self.hotKeyManager.register(
                     keyCode: newHotKey.keyCode,
@@ -146,6 +161,12 @@ final class DependencyContainer {
             modifiers: initialHotKey.carbonModifiers
         ) { [weak shelf] in
             shelf?.toggle()
+        }
+
+        let storageRef = self.storage
+        let initialDedupPolicy = settingsStore.current.deduplicationPolicy
+        DispatchQueue.global(qos: .background).async {
+            try? storageRef.rebuildDedupKeys(policy: initialDedupPolicy)
         }
 
         runRetentionGC()

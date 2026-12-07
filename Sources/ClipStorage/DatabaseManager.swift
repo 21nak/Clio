@@ -33,6 +33,10 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
     // MARK: - Upsert & Deduplication
 
     public func upsertClip(_ payload: NewClipPayload) throws -> UpsertResult {
+        try upsertClip(payload, policy: .default)
+    }
+
+    public func upsertClip(_ payload: NewClipPayload, policy: DeduplicationPolicy) throws -> UpsertResult {
         var preparedReps: [(uti: String, inlineData: Data?, blobHash: String?, byteSize: Int64)] = []
         var totalByteSize: Int64 = 0
 
@@ -48,6 +52,13 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
         }
 
         var meta = payload.previewMeta
+        if payload.contentType == .image, meta.imagePixelHash == nil {
+            let imgBytes = payload.imageDataForThumbnail ?? payload.representations.first?.data
+            if let imgBytes, let pxHash = ImagePixelHasher.pixelHash(from: imgBytes) {
+                meta.imagePixelHash = pxHash
+            }
+        }
+
         var generatedThumbnailPath: String?
         let candidateID = UUID().uuidString
 
@@ -59,30 +70,96 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
             if meta.imageHeight == nil { meta.imageHeight = thumbResult.originalHeight }
         }
 
+        let effectiveDedupKey: String
+        if let explicit = payload.dedupKey, !explicit.isEmpty {
+            effectiveDedupKey = explicit
+        } else {
+            effectiveDedupKey = DeduplicationFingerprint.computeKey(
+                contentType: payload.contentType,
+                plainText: payload.plainText,
+                previewMeta: meta,
+                filePaths: meta.filePaths,
+                imagePixelHash: meta.imagePixelHash,
+                fallbackHash: payload.contentHash,
+                fallbackData: payload.representations.first?.data,
+                policy: policy
+            )
+        }
+
         return try dbPool.write { db in
-            if let existingRow = try Row.fetchOne(
-                db,
-                sql: "SELECT * FROM clip_items WHERE content_hash = ?",
-                arguments: [payload.contentHash]
-            ) {
+            if policy.isEnabled,
+               let existingRow = try findMatchingDuplicateRow(
+                   in: db,
+                   contentHash: payload.contentHash,
+                   dedupKey: effectiveDedupKey,
+                   timestamp: payload.timestamp,
+                   policy: policy
+               ) {
                 if let thumb = generatedThumbnailPath {
                     try? FileManager.default.removeItem(at: blobStore.thumbnailURL(for: thumb))
                 }
 
                 let existingID: String = existingRow["id"]
+                let existingTypeRaw: String = existingRow["content_type"]
+                let existingType = ContentType(rawValue: existingTypeRaw) ?? .text
                 let existingBundleID: String? = existingRow["source_bundle_id"]
                 let existingAppName: String? = existingRow["source_app_name"]
                 let newBundleID: String? = payload.sourceBundleID ?? existingBundleID
                 let newAppName: String? = payload.sourceAppName ?? existingAppName
 
-                try db.execute(
-                    sql: """
-                    UPDATE clip_items
-                    SET last_copied_at = ?, source_bundle_id = ?, source_app_name = ?
-                    WHERE id = ?
-                    """,
-                    arguments: [payload.timestamp, newBundleID, newAppName, existingID]
-                )
+                switch policy.strategy {
+                case .ignoreDuplicate:
+                    try db.execute(
+                        sql: "UPDATE clip_items SET duplicate_count = duplicate_count + 1 WHERE id = ?",
+                        arguments: [existingID]
+                    )
+
+                case .mergeKeepPosition:
+                    try db.execute(
+                        sql: """
+                        UPDATE clip_items
+                        SET duplicate_count = duplicate_count + 1, dedup_key = ?
+                        WHERE id = ?
+                        """,
+                        arguments: [effectiveDedupKey, existingID]
+                    )
+                    if policy.keepRicherFormatOnMerge,
+                       DeduplicationFingerprint.formatRichnessScore(for: payload.contentType)
+                           > DeduplicationFingerprint.formatRichnessScore(for: existingType) {
+                        try upgradeItemFormat(
+                            db: db,
+                            itemID: existingID,
+                            newType: payload.contentType,
+                            newReps: preparedReps,
+                            totalByteSize: totalByteSize
+                        )
+                    }
+
+                case .mergeAndBumpToTop:
+                    try db.execute(
+                        sql: """
+                        UPDATE clip_items
+                        SET last_copied_at = ?, source_bundle_id = ?, source_app_name = ?,
+                            duplicate_count = duplicate_count + 1, dedup_key = ?
+                        WHERE id = ?
+                        """,
+                        arguments: [payload.timestamp, newBundleID, newAppName, effectiveDedupKey, existingID]
+                    )
+                    if policy.keepRicherFormatOnMerge,
+                       DeduplicationFingerprint.formatRichnessScore(for: payload.contentType)
+                           > DeduplicationFingerprint.formatRichnessScore(for: existingType) {
+                        try upgradeItemFormat(
+                            db: db,
+                            itemID: existingID,
+                            newType: payload.contentType,
+                            newReps: preparedReps,
+                            totalByteSize: totalByteSize
+                        )
+                    }
+
+                case .disabled:
+                    break
+                }
 
                 let updatedRow = try Row.fetchOne(db, sql: "SELECT * FROM clip_items WHERE id = ?", arguments: [existingID])!
                 return UpsertResult(item: Self.clipItem(from: updatedRow), wasDeduplicated: true)
@@ -92,14 +169,15 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
             try db.execute(
                 sql: """
                 INSERT INTO clip_items (
-                    id, content_hash, content_type, title, plain_text, ocr_text,
+                    id, content_hash, dedup_key, content_type, title, plain_text, ocr_text,
                     source_bundle_id, source_app_name, preview_meta_json,
-                    thumbnail_path, byte_size, created_at, last_copied_at
-                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                    thumbnail_path, byte_size, created_at, last_copied_at, duplicate_count
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 0)
                 """,
                 arguments: [
                     candidateID,
                     payload.contentHash,
+                    effectiveDedupKey,
                     payload.contentType.rawValue,
                     payload.title,
                     payload.plainText,
@@ -136,9 +214,87 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
                 thumbnailPath: generatedThumbnailPath,
                 byteSize: totalByteSize,
                 createdAt: payload.timestamp,
-                lastCopiedAt: payload.timestamp
+                lastCopiedAt: payload.timestamp,
+                duplicateCount: 0
             )
             return UpsertResult(item: item, wasDeduplicated: false)
+        }
+    }
+
+    private func findMatchingDuplicateRow(
+        in db: Database,
+        contentHash: String,
+        dedupKey: String,
+        timestamp: TimeInterval,
+        policy: DeduplicationPolicy
+    ) throws -> Row? {
+        switch policy.scope {
+        case .consecutiveOnly:
+            guard let latest = try Row.fetchOne(
+                db,
+                sql: "SELECT * FROM clip_items ORDER BY last_copied_at DESC LIMIT 1"
+            ) else {
+                return nil
+            }
+            let latestHash: String = latest["content_hash"]
+            let latestDedupKey: String? = latest["dedup_key"]
+            if latestDedupKey == dedupKey || latestHash == contentHash {
+                return latest
+            }
+            let computed = computeDedupKey(for: Self.clipItem(from: latest), db: db, policy: policy)
+            return computed == dedupKey ? latest : nil
+
+        case .recent24Hours:
+            let cutoff = timestamp - 86_400
+            return try Row.fetchOne(
+                db,
+                sql: """
+                SELECT * FROM clip_items
+                WHERE last_copied_at >= ?
+                  AND (dedup_key = ? OR content_hash = ?)
+                ORDER BY last_copied_at DESC
+                LIMIT 1
+                """,
+                arguments: [cutoff, dedupKey, contentHash]
+            )
+
+        case .allHistory:
+            return try Row.fetchOne(
+                db,
+                sql: """
+                SELECT * FROM clip_items
+                WHERE dedup_key = ? OR content_hash = ?
+                ORDER BY last_copied_at DESC
+                LIMIT 1
+                """,
+                arguments: [dedupKey, contentHash]
+            )
+        }
+    }
+
+    private func upgradeItemFormat(
+        db: Database,
+        itemID: String,
+        newType: ContentType,
+        newReps: [(uti: String, inlineData: Data?, blobHash: String?, byteSize: Int64)],
+        totalByteSize: Int64
+    ) throws {
+        try db.execute(
+            sql: "UPDATE clip_items SET content_type = ?, byte_size = ? WHERE id = ?",
+            arguments: [newType.rawValue, totalByteSize, itemID]
+        )
+        try db.execute(
+            sql: "DELETE FROM clip_representations WHERE item_id = ?",
+            arguments: [itemID]
+        )
+        for rep in newReps {
+            try db.execute(
+                sql: """
+                INSERT INTO clip_representations (item_id, uti, inline_data, blob_hash, byte_size)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                arguments: [itemID, rep.uti, rep.inlineData, rep.blobHash, rep.byteSize]
+            )
         }
     }
 
@@ -353,16 +509,47 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
         let inlineData: Data? = blobHash == nil ? newData : nil
 
         try dbPool.write { db in
-            guard let row = try Row.fetchOne(db, sql: "SELECT preview_meta_json FROM clip_items WHERE id = ?", arguments: [itemID]) else {
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT content_type, preview_meta_json FROM clip_items WHERE id = ?",
+                arguments: [itemID]
+            ) else {
                 return
             }
+            let typeRaw: String = row["content_type"]
+            let contentType = ContentType(rawValue: typeRaw) ?? .text
             var meta = PreviewMetadata.fromJSONString(row["preview_meta_json"])
             meta.charCount = newText.count
             meta.lineCount = newText.components(separatedBy: .newlines).count
 
+            let newDedupKey = DeduplicationFingerprint.computeKey(
+                contentType: contentType,
+                plainText: newText,
+                previewMeta: meta,
+                policy: .default
+            )
+            let newExactHash = DeduplicationFingerprint.computeKey(
+                contentType: contentType,
+                plainText: newText,
+                previewMeta: meta,
+                policy: DeduplicationPolicy(
+                    strategy: .mergeAndBumpToTop,
+                    scope: .allHistory,
+                    mergeAcrossTextFormats: false,
+                    ignoreWhitespaceDifferences: false,
+                    normalizeURLsAndColors: false,
+                    deduplicateImagesByPixels: false,
+                    keepRicherFormatOnMerge: false
+                )
+            )
+
             try db.execute(
-                sql: "UPDATE clip_items SET plain_text = ?, title = ?, preview_meta_json = ?, byte_size = ? WHERE id = ?",
-                arguments: [newText, newTitle, meta.toJSONString(), newSize, itemID]
+                sql: """
+                UPDATE clip_items
+                SET plain_text = ?, title = ?, preview_meta_json = ?, byte_size = ?, content_hash = ?, dedup_key = ?
+                WHERE id = ?
+                """,
+                arguments: [newText, newTitle, meta.toJSONString(), newSize, newExactHash, newDedupKey, itemID]
             )
 
             // Replace plain-text representation
@@ -534,6 +721,345 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
         }
     }
 
+    // MARK: - Deduplication Management
+
+    public func rebuildDedupKeys(policy: DeduplicationPolicy) throws {
+        try dbPool.write { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT * FROM clip_items")
+            for row in rows {
+                let item = Self.clipItem(from: row)
+                let (key, updatedMetaJSON) = computeDedupKeyAndUpdatedMeta(for: item, db: db, policy: policy)
+                if let updatedMetaJSON {
+                    try db.execute(
+                        sql: "UPDATE clip_items SET dedup_key = ?, preview_meta_json = ? WHERE id = ?",
+                        arguments: [key, updatedMetaJSON, item.id]
+                    )
+                } else {
+                    try db.execute(
+                        sql: "UPDATE clip_items SET dedup_key = ? WHERE id = ?",
+                        arguments: [key, item.id]
+                    )
+                }
+            }
+        }
+    }
+
+    public func scanDuplicates(policy: DeduplicationPolicy) throws -> DuplicateScanReport {
+        try dbPool.write { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT * FROM clip_items ORDER BY last_copied_at DESC, created_at DESC"
+            )
+            let pinnedIDs = Set(try String.fetchAll(db, sql: "SELECT DISTINCT item_id FROM pinboard_items"))
+
+            var buckets: [String: [ClipItem]] = [:]
+            var keyOrder: [String] = []
+
+            for row in rows {
+                var item = Self.clipItem(from: row)
+                let (key, updatedMetaJSON) = computeDedupKeyAndUpdatedMeta(for: item, db: db, policy: policy)
+                if let updatedMetaJSON {
+                    item.previewMetaJSON = updatedMetaJSON
+                    try db.execute(
+                        sql: "UPDATE clip_items SET dedup_key = ?, preview_meta_json = ? WHERE id = ?",
+                        arguments: [key, updatedMetaJSON, item.id]
+                    )
+                } else {
+                    let storedKey: String? = row["dedup_key"]
+                    if storedKey != key {
+                        try db.execute(
+                            sql: "UPDATE clip_items SET dedup_key = ? WHERE id = ?",
+                            arguments: [key, item.id]
+                        )
+                    }
+                }
+
+                if buckets[key] == nil {
+                    keyOrder.append(key)
+                    buckets[key] = [item]
+                } else {
+                    buckets[key]?.append(item)
+                }
+            }
+
+            var groups: [DuplicateGroup] = []
+            for key in keyOrder {
+                guard let items = buckets[key], items.count >= 2 else { continue }
+                let sorted = items.sorted { lhs, rhs in
+                    if lhs.lastCopiedAt != rhs.lastCopiedAt {
+                        return lhs.lastCopiedAt > rhs.lastCopiedAt
+                    }
+                    let lhsPinned = pinnedIDs.contains(lhs.id)
+                    let rhsPinned = pinnedIDs.contains(rhs.id)
+                    if lhsPinned != rhsPinned {
+                        return lhsPinned
+                    }
+                    return DeduplicationFingerprint.formatRichnessScore(for: lhs.contentType)
+                        > DeduplicationFingerprint.formatRichnessScore(for: rhs.contentType)
+                }
+                let primary = sorted[0]
+                let duplicates = Array(sorted.dropFirst())
+                let reclaimable = duplicates.reduce(Int64(0)) { $0 + $1.byteSize }
+                groups.append(DuplicateGroup(
+                    dedupKey: key,
+                    primaryItem: primary,
+                    duplicateItems: duplicates,
+                    reclaimableBytes: reclaimable
+                ))
+            }
+
+            groups.sort { lhs, rhs in
+                if lhs.duplicateItems.count != rhs.duplicateItems.count {
+                    return lhs.duplicateItems.count > rhs.duplicateItems.count
+                }
+                if lhs.reclaimableBytes != rhs.reclaimableBytes {
+                    return lhs.reclaimableBytes > rhs.reclaimableBytes
+                }
+                return lhs.primaryItem.lastCopiedAt > rhs.primaryItem.lastCopiedAt
+            }
+
+            return DuplicateScanReport(groups: groups, scannedItemCount: rows.count)
+        }
+    }
+
+    public func mergeDuplicateGroups(
+        _ groups: [DuplicateGroup],
+        keepRicherFormat: Bool = true
+    ) throws -> DuplicateCleanupReport {
+        var mergedGroupCount = 0
+        var removedItemCount = 0
+        var preservedPinboardLinks = 0
+        var reclaimedBytes: Int64 = 0
+
+        try dbPool.write { db in
+            for group in groups {
+                guard !group.duplicateItems.isEmpty else { continue }
+
+                guard let primaryRow = try Row.fetchOne(
+                    db,
+                    sql: "SELECT * FROM clip_items WHERE id = ?",
+                    arguments: [group.primaryItem.id]
+                ) else {
+                    continue
+                }
+
+                var primary = Self.clipItem(from: primaryRow)
+                var primaryMeta = primary.previewMeta
+                var maxLastCopied = primary.lastCopiedAt
+                var minCreated = primary.createdAt
+                var mergedDuplicateCount = primary.duplicateCount
+                var mergedOCRText = primary.ocrText
+                var mergedTitle = primary.title
+                var richerSourceID: String?
+                var richerSourceType: ContentType = primary.contentType
+                var richerSourceSize: Int64 = primary.byteSize
+
+                var existingDuplicateIDs: [String] = []
+
+                for dup in group.duplicateItems {
+                    guard let dupRow = try Row.fetchOne(
+                        db,
+                        sql: "SELECT * FROM clip_items WHERE id = ?",
+                        arguments: [dup.id]
+                    ) else {
+                        continue
+                    }
+
+                    let dupItem = Self.clipItem(from: dupRow)
+                    existingDuplicateIDs.append(dupItem.id)
+                    reclaimedBytes += dupItem.byteSize
+                    maxLastCopied = max(maxLastCopied, dupItem.lastCopiedAt)
+                    minCreated = min(minCreated, dupItem.createdAt)
+                    mergedDuplicateCount += 1 + dupItem.duplicateCount
+
+                    if (mergedOCRText == nil || mergedOCRText?.isEmpty == true),
+                       let dupOCR = dupItem.ocrText, !dupOCR.isEmpty {
+                        mergedOCRText = dupOCR
+                    }
+
+                    let dupMeta = dupItem.previewMeta
+                    if primaryMeta.customTitle == nil, let dupCustomTitle = dupMeta.customTitle {
+                        primaryMeta.customTitle = dupCustomTitle
+                        mergedTitle = dupCustomTitle
+                    }
+                    if primaryMeta.linkTitle == nil, let dupLinkTitle = dupMeta.linkTitle {
+                        primaryMeta.linkTitle = dupLinkTitle
+                    }
+                    if primaryMeta.linkThumbnailPath == nil, let dupThumb = dupMeta.linkThumbnailPath {
+                        primaryMeta.linkThumbnailPath = dupThumb
+                    }
+                    if primaryMeta.linkFaviconPath == nil, let dupFavicon = dupMeta.linkFaviconPath {
+                        primaryMeta.linkFaviconPath = dupFavicon
+                    }
+                    if primaryMeta.imagePixelHash == nil, let dupPx = dupMeta.imagePixelHash {
+                        primaryMeta.imagePixelHash = dupPx
+                    }
+
+                    if keepRicherFormat,
+                       DeduplicationFingerprint.formatRichnessScore(for: dupItem.contentType)
+                           > DeduplicationFingerprint.formatRichnessScore(for: richerSourceType) {
+                        richerSourceID = dupItem.id
+                        richerSourceType = dupItem.contentType
+                        richerSourceSize = dupItem.byteSize
+                    }
+
+                    // Preserve all pinboard memberships on the primary item
+                    let boardRows = try Row.fetchAll(
+                        db,
+                        sql: "SELECT pinboard_id, sort_order, pinned_at FROM pinboard_items WHERE item_id = ?",
+                        arguments: [dupItem.id]
+                    )
+                    for bRow in boardRows {
+                        try db.execute(
+                            sql: """
+                            INSERT OR IGNORE INTO pinboard_items (pinboard_id, item_id, sort_order, pinned_at)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            arguments: [bRow["pinboard_id"], primary.id, bRow["sort_order"], bRow["pinned_at"]]
+                        )
+                        if db.changesCount > 0 {
+                            preservedPinboardLinks += 1
+                        }
+                    }
+                }
+
+                guard !existingDuplicateIDs.isEmpty else { continue }
+
+                if let richerID = richerSourceID {
+                    let richerReps = try Row.fetchAll(
+                        db,
+                        sql: "SELECT uti, inline_data, blob_hash, byte_size FROM clip_representations WHERE item_id = ?",
+                        arguments: [richerID]
+                    )
+                    if !richerReps.isEmpty {
+                        try db.execute(
+                            sql: "DELETE FROM clip_representations WHERE item_id = ?",
+                            arguments: [primary.id]
+                        )
+                        for repRow in richerReps {
+                            try db.execute(
+                                sql: """
+                                INSERT INTO clip_representations (item_id, uti, inline_data, blob_hash, byte_size)
+                                VALUES (?, ?, ?, ?, ?)
+                                """,
+                                arguments: [primary.id, repRow["uti"], repRow["inline_data"], repRow["blob_hash"], repRow["byte_size"]]
+                            )
+                        }
+                        primary.contentType = richerSourceType
+                        primary.byteSize = richerSourceSize
+                    }
+                }
+
+                try db.execute(
+                    sql: """
+                    UPDATE clip_items
+                    SET content_type = ?, title = ?, ocr_text = ?, preview_meta_json = ?,
+                        byte_size = ?, created_at = ?, last_copied_at = ?,
+                        duplicate_count = ?, dedup_key = ?
+                    WHERE id = ?
+                    """,
+                    arguments: [
+                        primary.contentType.rawValue,
+                        mergedTitle,
+                        mergedOCRText,
+                        primaryMeta.toJSONString(),
+                        primary.byteSize,
+                        minCreated,
+                        maxLastCopied,
+                        mergedDuplicateCount,
+                        group.dedupKey,
+                        primary.id
+                    ]
+                )
+
+                for dupID in existingDuplicateIDs {
+                    try db.execute(sql: "DELETE FROM clip_items WHERE id = ?", arguments: [dupID])
+                    removedItemCount += db.changesCount
+                }
+
+                mergedGroupCount += 1
+            }
+        }
+
+        let (deletedBlobs, deletedThumbs) = try cleanupOrphanFiles()
+        return DuplicateCleanupReport(
+            mergedGroupCount: mergedGroupCount,
+            removedItemCount: removedItemCount,
+            preservedPinboardLinks: preservedPinboardLinks,
+            deletedBlobCount: deletedBlobs,
+            deletedThumbnailCount: deletedThumbs,
+            reclaimedBytes: reclaimedBytes
+        )
+    }
+
+    public func deduplicateHistory(policy: DeduplicationPolicy) throws -> DuplicateCleanupReport {
+        let report = try scanDuplicates(policy: policy)
+        return try mergeDuplicateGroups(report.groups, keepRicherFormat: policy.keepRicherFormatOnMerge)
+    }
+
+    public func deduplicationStats() throws -> DeduplicationStats {
+        try dbPool.read { db in
+            let totalHits = try Int.fetchOne(
+                db,
+                sql: "SELECT COALESCE(SUM(duplicate_count), 0) FROM clip_items"
+            ) ?? 0
+            let itemsWithDuplicates = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM clip_items WHERE duplicate_count > 0"
+            ) ?? 0
+            return DeduplicationStats(
+                totalDeduplicatedHits: totalHits,
+                itemsWithDuplicates: itemsWithDuplicates
+            )
+        }
+    }
+
+    private func computeDedupKey(
+        for item: ClipItem,
+        db: Database,
+        policy: DeduplicationPolicy
+    ) -> String {
+        computeDedupKeyAndUpdatedMeta(for: item, db: db, policy: policy).0
+    }
+
+    private func computeDedupKeyAndUpdatedMeta(
+        for item: ClipItem,
+        db: Database,
+        policy: DeduplicationPolicy
+    ) -> (String, String?) {
+        var meta = item.previewMeta
+        var updatedMetaJSON: String?
+
+        if item.contentType == .image,
+           policy.deduplicateImagesByPixels,
+           meta.imagePixelHash == nil {
+            if let repRow = try? Row.fetchOne(
+                db,
+                sql: "SELECT inline_data, blob_hash FROM clip_representations WHERE item_id = ? ORDER BY id ASC LIMIT 1",
+                arguments: [item.id]
+            ) {
+                let inlineData: Data? = repRow["inline_data"]
+                let blobHash: String? = repRow["blob_hash"]
+                let rawData: Data? = inlineData ?? (blobHash.flatMap { try? blobStore.readBlob(hash: $0) })
+                if let rawData, let pxHash = ImagePixelHasher.pixelHash(from: rawData) {
+                    meta.imagePixelHash = pxHash
+                    updatedMetaJSON = meta.toJSONString()
+                }
+            }
+        }
+
+        let key = DeduplicationFingerprint.computeKey(
+            contentType: item.contentType,
+            plainText: item.plainText,
+            previewMeta: meta,
+            filePaths: meta.filePaths,
+            imagePixelHash: meta.imagePixelHash,
+            fallbackHash: item.contentHash,
+            policy: policy
+        )
+        return (key, updatedMetaJSON)
+    }
+
     // MARK: - Retention, Stats & Backup
 
     public func runGarbageCollection(
@@ -685,6 +1211,8 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
 
         try dbPool.write { db in
             var idMap: [String: String] = [:]
+            let hasDedupKey = srcItems.first?.columnNames.contains("dedup_key") ?? false
+            let hasDupCount = srcItems.first?.columnNames.contains("duplicate_count") ?? false
 
             for row in srcItems {
                 let srcID: String = row["id"]
@@ -693,19 +1221,21 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
                     idMap[srcID] = existingID
                     continue
                 }
+                let srcDedupKey: String = (hasDedupKey ? (row["dedup_key"] as String?) : nil) ?? hash
+                let srcDupCount: Int = (hasDupCount ? (row["duplicate_count"] as Int?) : nil) ?? 0
                 idMap[srcID] = srcID
                 try db.execute(
                     sql: """
                     INSERT OR IGNORE INTO clip_items (
-                        id, content_hash, content_type, title, plain_text, ocr_text,
+                        id, content_hash, dedup_key, content_type, title, plain_text, ocr_text,
                         source_bundle_id, source_app_name, preview_meta_json,
-                        thumbnail_path, byte_size, created_at, last_copied_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        thumbnail_path, byte_size, created_at, last_copied_at, duplicate_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     arguments: [
-                        srcID, hash, row["content_type"], row["title"], row["plain_text"], row["ocr_text"],
+                        srcID, hash, srcDedupKey, row["content_type"], row["title"], row["plain_text"], row["ocr_text"],
                         row["source_bundle_id"], row["source_app_name"], row["preview_meta_json"],
-                        row["thumbnail_path"], row["byte_size"], row["created_at"], row["last_copied_at"]
+                        row["thumbnail_path"], row["byte_size"], row["created_at"], row["last_copied_at"], srcDupCount
                     ]
                 )
                 if db.changesCount > 0 {
@@ -836,7 +1366,8 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
             thumbnailPath: row["thumbnail_path"],
             byteSize: row["byte_size"],
             createdAt: row["created_at"],
-            lastCopiedAt: row["last_copied_at"]
+            lastCopiedAt: row["last_copied_at"],
+            duplicateCount: (row["duplicate_count"] as Int?) ?? 0
         )
     }
 }

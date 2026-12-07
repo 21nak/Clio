@@ -409,6 +409,227 @@ let tests: [(name: String, body: () throws -> Void)] = [
         try assertEqual(ShelfKeyRouter.route(keyCode: ShelfKeyRouter.kVK_Escape, modifiers: [], characters: nil, context: qlOpen), .closeQuickLook)
         try assertEqual(ShelfKeyRouter.route(keyCode: ShelfKeyRouter.kVK_Escape, modifiers: [], characters: nil, context: searching), .collapseAndClearSearch)
         try assertEqual(ShelfKeyRouter.route(keyCode: ShelfKeyRouter.kVK_Escape, modifiers: [], characters: nil, context: browsing), .hidePanel)
+    }),
+
+    ("Deduplication: strategies (bump/keepPosition/ignore/disabled) & scopes (all/24h/consecutive)", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. mergeKeepPosition
+        let keepPosPolicy = DeduplicationPolicy(strategy: .mergeKeepPosition, scope: .allHistory)
+        let a = try db.upsertClip(NewClipPayload(
+            contentHash: "h-a",
+            contentType: .text,
+            title: "Alpha",
+            plainText: "Alpha",
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("Alpha".utf8))],
+            timestamp: 1000
+        ), policy: keepPosPolicy)
+        let b = try db.upsertClip(NewClipPayload(
+            contentHash: "h-b",
+            contentType: .text,
+            title: "Beta",
+            plainText: "Beta",
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("Beta".utf8))],
+            timestamp: 2000
+        ), policy: keepPosPolicy)
+        let aDup = try db.upsertClip(NewClipPayload(
+            contentHash: "h-a",
+            contentType: .text,
+            title: "Alpha",
+            plainText: "Alpha",
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("Alpha".utf8))],
+            timestamp: 3000
+        ), policy: keepPosPolicy)
+        try assertEqual(aDup.wasDeduplicated, true)
+        try assertEqual(aDup.item.id, a.item.id)
+        try assertEqual(aDup.item.lastCopiedAt, 1000, "mergeKeepPosition should preserve original timestamp")
+        try assertEqual(aDup.item.duplicateCount, 1)
+
+        let h1 = try db.fetchHistory(limit: 10, offset: 0, contentType: nil)
+        try assertEqual(h1[0].id, b.item.id, "Beta should remain at top")
+
+        // 2. consecutiveOnly: Alpha is NOT latest (Beta is latest), so Alpha creates a new entry
+        let consecutivePolicy = DeduplicationPolicy(strategy: .mergeAndBumpToTop, scope: .consecutiveOnly)
+        let aNonConsecutive = try db.upsertClip(NewClipPayload(
+            contentHash: "h-a",
+            contentType: .text,
+            title: "Alpha",
+            plainText: "Alpha",
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("Alpha".utf8))],
+            timestamp: 4000
+        ), policy: consecutivePolicy)
+        try assertEqual(aNonConsecutive.wasDeduplicated, false)
+
+        // Immediately repeating Alpha now IS consecutive -> deduplicated
+        let aConsecutive = try db.upsertClip(NewClipPayload(
+            contentHash: "h-a",
+            contentType: .text,
+            title: "Alpha",
+            plainText: "Alpha",
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("Alpha".utf8))],
+            timestamp: 4500
+        ), policy: consecutivePolicy)
+        try assertEqual(aConsecutive.wasDeduplicated, true)
+        try assertEqual(aConsecutive.item.id, aNonConsecutive.item.id)
+
+        // 3. recent24Hours: >24h later creates new entry
+        let recent24Policy = DeduplicationPolicy(strategy: .mergeAndBumpToTop, scope: .recent24Hours)
+        let aLater = try db.upsertClip(NewClipPayload(
+            contentHash: "h-a",
+            contentType: .text,
+            title: "Alpha",
+            plainText: "Alpha",
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("Alpha".utf8))],
+            timestamp: 4500 + 90_000
+        ), policy: recent24Policy)
+        try assertEqual(aLater.wasDeduplicated, false)
+
+        // 4. disabled: always inserts new entry
+        let disabledPolicy = DeduplicationPolicy(strategy: .disabled)
+        let aDisabled = try db.upsertClip(NewClipPayload(
+            contentHash: "h-a",
+            contentType: .text,
+            title: "Alpha",
+            plainText: "Alpha",
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("Alpha".utf8))],
+            timestamp: 4500 + 90_100
+        ), policy: disabledPolicy)
+        try assertEqual(aDisabled.wasDeduplicated, false)
+    }),
+
+    ("Deduplication: cross-format text upgrade, whitespace/URL/color normalization & image pixel hash", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let policy = DeduplicationPolicy.default
+
+        // Cross-format text + whitespace normalization + richer format upgrade
+        let plainRes = try db.upsertClip(NewClipPayload(
+            contentHash: "raw-plain",
+            contentType: .text,
+            title: "Hello World",
+            plainText: "  Hello\r\nWorld  ",
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("  Hello\r\nWorld  ".utf8))],
+            timestamp: 1000
+        ), policy: policy)
+        try assertEqual(plainRes.wasDeduplicated, false)
+
+        let rtfRes = try db.upsertClip(NewClipPayload(
+            contentHash: "raw-rtf",
+            contentType: .rtf,
+            title: "Hello World",
+            plainText: "Hello\nWorld",
+            representations: [
+                ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("Hello\nWorld".utf8)),
+                ClipRepresentationInput(uti: "public.rtf", data: Data("{\\rtf1 Hello}".utf8))
+            ],
+            timestamp: 2000
+        ), policy: policy)
+        try assertEqual(rtfRes.wasDeduplicated, true)
+        try assertEqual(rtfRes.item.id, plainRes.item.id)
+        try assertEqual(rtfRes.item.contentType, .rtf, "Expected plain text to upgrade to RTF")
+
+        // Color semantic normalization (#fff vs rgb(255, 255, 255))
+        let c1 = ContentClassifier.classify(plainText: "#fff")
+        let c2 = ContentClassifier.classify(plainText: "rgb(255, 255, 255)")
+        let k1 = DeduplicationFingerprint.computeKey(contentType: c1.contentType, plainText: c1.plainText, previewMeta: c1.previewMeta, policy: policy)
+        let k2 = DeduplicationFingerprint.computeKey(contentType: c2.contentType, plainText: c2.plainText, previewMeta: c2.previewMeta, policy: policy)
+        try assertEqual(k1, k2, "Equivalent colors should produce identical dedup key")
+
+        // URL semantic normalization
+        let u1 = ContentClassifier.classify(plainText: "https://Example.COM:443/docs/")
+        let u2 = ContentClassifier.classify(plainText: "https://example.com/docs")
+        let uk1 = DeduplicationFingerprint.computeKey(contentType: u1.contentType, plainText: u1.plainText, previewMeta: u1.previewMeta, policy: policy)
+        let uk2 = DeduplicationFingerprint.computeKey(contentType: u2.contentType, plainText: u2.plainText, previewMeta: u2.previewMeta, policy: policy)
+        try assertEqual(uk1, uk2, "Equivalent URLs should produce identical dedup key")
+
+        // Image pixel hash: same image in PNG vs TIFF
+        let pngData = makeSamplePNG(width: 120, height: 80)
+        let rep = NSBitmapImageRep(data: pngData)!
+        let tiffData = rep.tiffRepresentation!
+        let pngPx = ImagePixelHasher.pixelHash(from: pngData)
+        let tiffPx = ImagePixelHasher.pixelHash(from: tiffData)
+        try assertTrue(pngPx != nil && pngPx == tiffPx, "PNG and TIFF of identical image should share pixel hash")
+
+        let img1 = try db.upsertClip(NewClipPayload(
+            contentHash: "raw-img-png",
+            contentType: .image,
+            title: "PNG",
+            representations: [ClipRepresentationInput(uti: "public.png", data: pngData)],
+            imageDataForThumbnail: pngData,
+            timestamp: 3000
+        ), policy: policy)
+        let img2 = try db.upsertClip(NewClipPayload(
+            contentHash: "raw-img-tiff",
+            contentType: .image,
+            title: "TIFF",
+            representations: [ClipRepresentationInput(uti: "public.tiff", data: tiffData)],
+            imageDataForThumbnail: tiffData,
+            timestamp: 4000
+        ), policy: policy)
+        try assertEqual(img2.wasDeduplicated, true)
+        try assertEqual(img2.item.id, img1.item.id)
+    }),
+
+    ("Deduplication: historical scan & merge preserves Pinboards, OCR, customTitle & cleans orphans", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let disabled = DeduplicationPolicy(strategy: .disabled)
+        let bigData = Data(repeating: 0x42, count: 70 * 1024)
+
+        let older = try db.upsertClip(NewClipPayload(
+            contentHash: "hist-1",
+            contentType: .text,
+            title: "Duplicate Note",
+            plainText: "Duplicate Note\r\n",
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: bigData)],
+            timestamp: 1000
+        ), policy: disabled).item
+        try db.updateCustomTitle(itemID: older.id, customTitle: "重要备注")
+        try db.updateOCRText(itemID: older.id, ocrText: "OCR 保留文本")
+
+        let board = try db.createPinboard(name: "核心看板", colorHex: "#007AFF")
+        try db.addItem(older.id, toPinboard: board.id)
+
+        let newer = try db.upsertClip(NewClipPayload(
+            contentHash: "hist-2",
+            contentType: .rtf,
+            title: "Duplicate Note",
+            plainText: "Duplicate Note",
+            representations: [
+                ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("Duplicate Note".utf8)),
+                ClipRepresentationInput(uti: "public.rtf", data: Data("{\\rtf1 Duplicate Note}".utf8))
+            ],
+            timestamp: 2000
+        ), policy: disabled).item
+
+        let scan = try db.scanDuplicates(policy: .default)
+        try assertEqual(scan.groups.count, 1)
+        try assertEqual(scan.totalDuplicateItemCount, 1)
+        try assertEqual(scan.groups[0].primaryItem.id, newer.id)
+
+        let cleanup = try db.mergeDuplicateGroups(scan.groups, keepRicherFormat: true)
+        try assertEqual(cleanup.mergedGroupCount, 1)
+        try assertEqual(cleanup.removedItemCount, 1)
+        try assertEqual(cleanup.preservedPinboardLinks, 1)
+        try assertEqual(cleanup.deletedBlobCount, 1)
+
+        // Verify Pinboard link, customTitle, OCR, and stats were all preserved on the surviving item
+        let boardItems = try db.fetchItems(inPinboard: board.id, contentType: nil, limit: 10, offset: 0)
+        try assertEqual(boardItems.count, 1)
+        try assertEqual(boardItems[0].id, newer.id)
+        try assertEqual(boardItems[0].previewMeta.customTitle, "重要备注")
+        try assertEqual(boardItems[0].ocrText, "OCR 保留文本")
+        try assertEqual(boardItems[0].duplicateCount, 1)
+
+        let stats = try db.deduplicationStats()
+        try assertEqual(stats.totalDeduplicatedHits, 1)
+        try assertEqual(stats.itemsWithDuplicates, 1)
+
+        let scanAfter = try db.scanDuplicates(policy: .default)
+        try assertEqual(scanAfter.groups.count, 0)
     })
 ]
 

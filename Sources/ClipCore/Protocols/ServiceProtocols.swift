@@ -46,6 +46,7 @@ public enum PasteResult: Sendable, Equatable {
 
 public protocol ClipStorageProtocol: Sendable {
     func upsertClip(_ payload: NewClipPayload) throws -> UpsertResult
+    func upsertClip(_ payload: NewClipPayload, policy: DeduplicationPolicy) throws -> UpsertResult
     func fetchHistory(limit: Int, offset: Int, contentType: ContentType?) throws -> [ClipItem]
     func searchClips(query: String, contentType: ContentType?, pinboardID: String?, limit: Int) throws -> [ClipItem]
     func fetchRepresentations(forItemID itemID: String) throws -> [ClipRepresentation]
@@ -70,6 +71,13 @@ public protocol ClipStorageProtocol: Sendable {
     func removeItem(_ itemID: String, fromPinboard pinboardID: String) throws
     func pinboardIDs(forItemID itemID: String) throws -> Set<String>
     func fetchItems(inPinboard pinboardID: String, contentType: ContentType?, limit: Int, offset: Int) throws -> [ClipItem]
+
+    // Deduplication Management
+    func rebuildDedupKeys(policy: DeduplicationPolicy) throws
+    func scanDuplicates(policy: DeduplicationPolicy) throws -> DuplicateScanReport
+    func mergeDuplicateGroups(_ groups: [DuplicateGroup], keepRicherFormat: Bool) throws -> DuplicateCleanupReport
+    func deduplicateHistory(policy: DeduplicationPolicy) throws -> DuplicateCleanupReport
+    func deduplicationStats() throws -> DeduplicationStats
 
     // Retention, Stats & Backup
     func runGarbageCollection(policy: RetentionPolicy, now: TimeInterval) throws -> GCReport

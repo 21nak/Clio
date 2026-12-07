@@ -17,6 +17,7 @@ public struct PreviewMetadata: Codable, Sendable, Equatable {
     public var fileCount: Int?
     public var sourceAccentHex: String?
     public var customTitle: String?
+    public var imagePixelHash: String?
 
     public init(
         charCount: Int? = nil,
@@ -34,7 +35,8 @@ public struct PreviewMetadata: Codable, Sendable, Equatable {
         filePaths: [String]? = nil,
         fileCount: Int? = nil,
         sourceAccentHex: String? = nil,
-        customTitle: String? = nil
+        customTitle: String? = nil,
+        imagePixelHash: String? = nil
     ) {
         self.charCount = charCount
         self.lineCount = lineCount
@@ -52,6 +54,7 @@ public struct PreviewMetadata: Codable, Sendable, Equatable {
         self.fileCount = fileCount
         self.sourceAccentHex = sourceAccentHex
         self.customTitle = customTitle
+        self.imagePixelHash = imagePixelHash
     }
 
     public func toJSONString() -> String? {
@@ -82,6 +85,7 @@ public struct ClipItem: Identifiable, Codable, Sendable, Equatable, Hashable {
     public var byteSize: Int64
     public var createdAt: TimeInterval
     public var lastCopiedAt: TimeInterval
+    public var duplicateCount: Int
 
     public init(
         id: String = UUID().uuidString,
@@ -96,7 +100,8 @@ public struct ClipItem: Identifiable, Codable, Sendable, Equatable, Hashable {
         thumbnailPath: String? = nil,
         byteSize: Int64,
         createdAt: TimeInterval = Date().timeIntervalSince1970,
-        lastCopiedAt: TimeInterval = Date().timeIntervalSince1970
+        lastCopiedAt: TimeInterval = Date().timeIntervalSince1970,
+        duplicateCount: Int = 0
     ) {
         self.id = id
         self.contentHash = contentHash
@@ -111,6 +116,7 @@ public struct ClipItem: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.byteSize = byteSize
         self.createdAt = createdAt
         self.lastCopiedAt = lastCopiedAt
+        self.duplicateCount = duplicateCount
     }
 
     public var previewMeta: PreviewMetadata {
@@ -159,6 +165,7 @@ public struct ClipRepresentationInput: Sendable, Equatable {
 
 public struct NewClipPayload: Sendable {
     public let contentHash: String
+    public let dedupKey: String?
     public let contentType: ContentType
     public let title: String
     public let plainText: String?
@@ -171,6 +178,7 @@ public struct NewClipPayload: Sendable {
 
     public init(
         contentHash: String,
+        dedupKey: String? = nil,
         contentType: ContentType,
         title: String,
         plainText: String? = nil,
@@ -182,6 +190,7 @@ public struct NewClipPayload: Sendable {
         timestamp: TimeInterval = Date().timeIntervalSince1970
     ) {
         self.contentHash = contentHash
+        self.dedupKey = dedupKey
         self.contentType = contentType
         self.title = title
         self.plainText = plainText
