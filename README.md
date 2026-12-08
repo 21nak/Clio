@@ -18,6 +18,14 @@
 
 *Clio is an independent open-source project and is not affiliated with any commercial clipboard software.*
 
+<p align="center">
+  <img src="Assets/preview-overview.png" alt="Clio Liquid Glass bottom clipboard shelf overview" width="100%" />
+</p>
+
+<p align="center">
+  <img src="Assets/preview-demo.gif" alt="Clio Pinboards switching and instant search demo" width="100%" />
+</p>
+
 ---
 
 ## Features

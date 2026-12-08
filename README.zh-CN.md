@@ -18,6 +18,14 @@
 
 *Clio 是一个独立的开源项目，与任何商业剪贴板软件无关联。*
 
+<p align="center">
+  <img src="Assets/preview-overview.png" alt="Clio 底部液态玻璃横向卡片台全景" width="100%" />
+</p>
+
+<p align="center">
+  <img src="Assets/preview-demo.gif" alt="Clio 看板切换与即时搜索演示" width="100%" />
+</p>
+
 ---
 
 ## 核心特性
