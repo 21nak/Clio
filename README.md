@@ -87,6 +87,10 @@ To enable automatic `⌘V` direct pasting into other apps, grant **Clio** permis
 
 *(For downloaded unsigned/self-signed builds, remove the quarantine attribute once with `xattr -cr /Applications/Clio.app`.)*
 
+## Acknowledgments
+
+Thanks to the [LINUX DO](https://linux.do/) community for its support.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

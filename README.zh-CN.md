@@ -87,6 +87,10 @@ open /Applications/Clio.app
 
 *（如果是下载的未公证/自签名构建包，首次打开前可执行一次 `xattr -cr /Applications/Clio.app` 移除隔离属性。）*
 
+## 致谢
+
+感谢 [LINUX DO](https://linux.do/) 社区的支持。
+
 ## 开源协议
 
 MIT — 详见 [LICENSE](LICENSE)。
