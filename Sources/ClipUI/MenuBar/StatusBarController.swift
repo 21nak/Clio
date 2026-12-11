@@ -8,21 +8,27 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let privacyGuard: PrivacyGuard
     private let storage: any ClipStorageProtocol
-    private let onToggleShelf: () -> Void
+    private let onOpenShelf: () -> Void
+    private let isScreenSharingModeEnabled: () -> Bool
+    private let onToggleScreenSharingMode: () -> Void
     private let onOpenSettings: () -> Void
     private let onHistoryCleared: () -> Void
 
     public init(
         privacyGuard: PrivacyGuard,
         storage: any ClipStorageProtocol,
-        onToggleShelf: @escaping () -> Void,
+        onOpenShelf: @escaping () -> Void,
+        isScreenSharingModeEnabled: @escaping () -> Bool,
+        onToggleScreenSharingMode: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
         onHistoryCleared: @escaping () -> Void
     ) {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.privacyGuard = privacyGuard
         self.storage = storage
-        self.onToggleShelf = onToggleShelf
+        self.onOpenShelf = onOpenShelf
+        self.isScreenSharingModeEnabled = isScreenSharingModeEnabled
+        self.onToggleScreenSharingMode = onToggleScreenSharingMode
         self.onOpenSettings = onOpenSettings
         self.onHistoryCleared = onHistoryCleared
         super.init()
@@ -35,6 +41,11 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     public func updateIcon() {
         guard let button = statusItem.button else { return }
+        if isScreenSharingModeEnabled() {
+            button.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "屏幕共享模式已开启")
+            button.alphaValue = 1
+            return
+        }
         let image = Self.makeClioMenuBarIcon(paused: privacyGuard.isPaused)
         image.isTemplate = true
         button.image = image
@@ -95,10 +106,23 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         menu.removeAllItems()
         updateIcon()
 
-        let openItem = NSMenuItem(title: "打开 Clio", action: #selector(handleToggleShelf), keyEquivalent: "V")
+        let sharing = isScreenSharingModeEnabled()
+        let openItem = NSMenuItem(
+            title: sharing ? "历史面板已锁定" : "打开 Clio",
+            action: sharing ? nil : #selector(handleOpenShelf),
+            keyEquivalent: sharing ? "" : "V"
+        )
         openItem.keyEquivalentModifierMask = [.command, .shift]
         openItem.target = self
         menu.addItem(openItem)
+
+        let sharingItem = NSMenuItem(
+            title: sharing ? "退出屏幕共享模式" : "开启屏幕共享模式",
+            action: #selector(handleToggleScreenSharing),
+            keyEquivalent: ""
+        )
+        sharingItem.target = self
+        menu.addItem(sharingItem)
 
         menu.addItem(.separator())
 
@@ -150,8 +174,16 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(quitItem)
     }
 
-    @objc private func handleToggleShelf() {
-        onToggleShelf()
+    @objc private func handleOpenShelf() {
+        // Present after AppKit finishes tracking the status menu.
+        DispatchQueue.main.async { [weak self] in
+            self?.onOpenShelf()
+        }
+    }
+
+    @objc private func handleToggleScreenSharing() {
+        onToggleScreenSharingMode()
+        updateIcon()
     }
 
     @objc private func handleOpenSettings() {
