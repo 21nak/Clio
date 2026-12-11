@@ -3,6 +3,7 @@ import ClipCapture
 import ClipCore
 import ClipEnrichment
 import ClipStorage
+import ClipUI
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -630,6 +631,233 @@ let tests: [(name: String, body: () throws -> Void)] = [
 
         let scanAfter = try db.scanDuplicates(policy: .default)
         try assertEqual(scanAfter.groups.count, 0)
+    }),
+
+    ("Issue 1: ShelfWindowController resets to Clipboard History on open", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let item1 = try db.upsertClip(NewClipPayload(
+            contentHash: "open-1",
+            contentType: .text,
+            title: "First",
+            plainText: "First",
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("First".utf8))],
+            timestamp: 1000
+        )).item
+        _ = try db.upsertClip(NewClipPayload(
+            contentHash: "open-2",
+            contentType: .text,
+            title: "Second",
+            plainText: "Second",
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("Second".utf8))],
+            timestamp: 2000
+        ))
+        let board = try db.createPinboard(name: "常用", colorHex: "#2E6BE6")
+        try db.addItem(item1.id, toPinboard: board.id)
+
+        try MainActor.assumeIsolated {
+            let executor = PasteExecutor(storage: db, monitor: nil)
+            let shelf = ShelfWindowController(storage: db, pasteExecutor: executor)
+            shelf.selectPinboard(id: board.id)
+            shelf.setContentTypeFilter(.image)
+            try assertEqual(shelf.currentPinboardID, board.id)
+            try assertEqual(shelf.currentContentTypeFilter, .image)
+
+            // Re-opening must reset back to Clipboard History (nil pinboard & cleared filter)
+            shelf.resetStateForOpen()
+            try assertEqual(shelf.currentPinboardID, nil)
+            try assertEqual(shelf.currentContentTypeFilter, nil)
+            try assertEqual(shelf.currentSearchQuery, "")
+            try assertEqual(shelf.currentSelectedIndex, 1)
+        }
+    }),
+
+    ("Issue 2: PasteExecutor suppresses Cmd+V on Finder Desktop only", {
+        let desktop = PasteTargetContext(
+            bundleIdentifier: "com.apple.finder",
+            focusedElementRole: "AXGroup",
+            focusedWindowRole: nil,
+            focusedWindowSubrole: nil,
+            hasStandardWindowForFocusedElement: false
+        )
+        try assertTrue(PasteExecutor.shouldSuppressSimulatedPaste(for: desktop), "Desktop must suppress simulated Cmd+V")
+
+        let desktopWithBgWindow = PasteTargetContext(
+            bundleIdentifier: "com.apple.finder",
+            focusedElementRole: "AXScrollArea",
+            focusedWindowRole: "AXWindow",
+            focusedWindowSubrole: "AXStandardWindow",
+            hasStandardWindowForFocusedElement: false
+        )
+        try assertTrue(PasteExecutor.shouldSuppressSimulatedPaste(for: desktopWithBgWindow), "Desktop with background Finder window must still suppress Cmd+V")
+
+        let finderRename = PasteTargetContext(
+            bundleIdentifier: "com.apple.finder",
+            focusedElementRole: "AXTextField",
+            hasStandardWindowForFocusedElement: false
+        )
+        try assertTrue(!PasteExecutor.shouldSuppressSimulatedPaste(for: finderRename), "Finder rename text field must allow Cmd+V")
+
+        let finderSearch = PasteTargetContext(
+            bundleIdentifier: "com.apple.finder",
+            focusedElementRole: "AXTextField",
+            focusedElementSubrole: "AXSearchField",
+            hasStandardWindowForFocusedElement: true
+        )
+        try assertTrue(!PasteExecutor.shouldSuppressSimulatedPaste(for: finderSearch), "Finder search field must allow Cmd+V")
+
+        let finderFolder = PasteTargetContext(
+            bundleIdentifier: "com.apple.finder",
+            focusedElementRole: "AXOutline",
+            focusedWindowRole: "AXWindow",
+            focusedWindowSubrole: "AXStandardWindow",
+            hasStandardWindowForFocusedElement: true
+        )
+        try assertTrue(!PasteExecutor.shouldSuppressSimulatedPaste(for: finderFolder), "Standard Finder folder window must allow Cmd+V")
+
+        let safari = PasteTargetContext(bundleIdentifier: "com.apple.Safari")
+        try assertTrue(!PasteExecutor.shouldSuppressSimulatedPaste(for: safari), "Non-Finder apps must allow Cmd+V")
+    }),
+
+    ("Issue 3A: Image classification (UTIs, single image files, composite browser/IM copies)", {
+        // Extended image UTIs
+        for uti in ["public.png", "public.jpeg", "public.webp", "org.webmproject.webp", "public.heic", "public.heif", "com.compuserve.gif", "public.tiff", "com.microsoft.bmp", "public.avif"] {
+            try assertTrue(ImageTypeSupport.isImageUTI(uti), "Expected \(uti) to be recognized as image UTI")
+        }
+
+        // Single image files -> .image (preserving filePaths & imageFormat)
+        for (path, fmt) in [("/tmp/a.png", "PNG"), ("/tmp/b.webp", "WebP"), ("/tmp/c.HEIC", "HEIC"), ("/tmp/d.gif", "GIF"), ("/tmp/e.jpg", "JPEG")] {
+            let res = ContentClassifier.classify(plainText: nil, hasImage: false, fileURLs: [URL(fileURLWithPath: path)])
+            try assertEqual(res.contentType, .image)
+            try assertEqual(res.previewMeta.filePaths, [path])
+            try assertEqual(res.previewMeta.imageFormat, fmt)
+        }
+
+        // Multiple image files stay .file
+        let multi = ContentClassifier.classify(plainText: nil, fileURLs: [URL(fileURLWithPath: "/tmp/a.png"), URL(fileURLWithPath: "/tmp/b.png")])
+        try assertEqual(multi.contentType, .file)
+
+        // Browser "Copy Image" (image + URL + <img> HTML) -> .image
+        let browserImg = ContentClassifier.classify(
+            plainText: "https://cdn.example.com/photo.webp",
+            hasHTML: true,
+            htmlContent: "<img src=\"https://cdn.example.com/photo.webp\">",
+            hasImage: true,
+            imageFormat: "WebP"
+        )
+        try assertEqual(browserImg.contentType, .image)
+
+        // Screenshot / IM copy (image + filename plainText) -> .image
+        let namedImg = ContentClassifier.classify(
+            plainText: "CleanShot 2026-04-01.png",
+            hasImage: true,
+            imageFormat: "PNG"
+        )
+        try assertEqual(namedImg.contentType, .image)
+
+        // RTF document with rendered preview stays .rtf
+        let rtf = ContentClassifier.classify(
+            plainText: "Quarterly Report",
+            hasRTF: true,
+            hasImage: true,
+            imageFormat: "TIFF"
+        )
+        try assertEqual(rtf.contentType, .rtf)
+    }),
+
+    ("Issue 3B: ClipCardViewItem preserves header, time & source app on image cards", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let png = makeSamplePNG(width: 1584, height: 1096)
+        let res = try db.upsertClip(NewClipPayload(
+            contentHash: "card-img-meta-1",
+            contentType: .image,
+            title: "图片 (PNG)",
+            sourceBundleID: "com.apple.Safari",
+            sourceAppName: "Safari",
+            representations: [ClipRepresentationInput(uti: "public.png", data: png)],
+            imageDataForThumbnail: png,
+            timestamp: Date().timeIntervalSince1970 - 120
+        ))
+
+        try MainActor.assumeIsolated {
+            let host = NSView(frame: NSRect(x: 0, y: 0, width: 232, height: 230))
+            let card = ClipCardViewItem()
+            card.view.frame = NSRect(x: 0, y: 0, width: 232, height: 230)
+            host.addSubview(card.view)
+            card.configure(with: res.item, index: 0, storage: db, boardColorHex: nil, showShortcutHint: false)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            let snap = card.layoutSnapshot()
+
+            try assertTrue(!snap.headerHidden, "Header must remain visible on image cards")
+            try assertEqual(snap.headerFrame.height, 48, "History header height must be 48pt")
+            try assertTrue(snap.headerFrame.minY >= snap.bodyFrame.maxY, "Header must sit cleanly above body without overlap")
+            try assertEqual(snap.imageCheckerboardFrame.height, snap.bodyFrame.height, "Image checkerboard must stay confined to bodyContainer")
+            try assertTrue(!snap.timeHidden, "Time label must be visible on image cards")
+            try assertTrue(snap.timeText.contains("Safari"), "Time/source subtitle should include source app name, got: \(snap.timeText)")
+            try assertTrue(!snap.appIconHidden && snap.hasAppIcon, "Source app icon must be visible on image cards")
+        }
+    }),
+
+    ("Issue 3A: v3_reclassify_images migrates legacy image files & composite image rows", {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClioMigrationTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Initialize DB, then insert legacy rows and rewind v3 migration via sqlite3
+        do {
+            let db = try DatabaseManager(baseDirectory: dir)
+            _ = try db.upsertClip(NewClipPayload(
+                contentHash: "legacy-img-file",
+                contentType: .file,
+                title: "CleanShot.png",
+                plainText: "/tmp/CleanShot.png",
+                previewMeta: PreviewMetadata(filePaths: ["/tmp/CleanShot.png"], fileCount: 1),
+                representations: [ClipRepresentationInput(uti: "public.file-url", data: Data("file:///tmp/CleanShot.png".utf8))],
+                timestamp: 1000
+            ))
+            _ = try db.upsertClip(NewClipPayload(
+                contentHash: "legacy-browser-img",
+                contentType: .link,
+                title: "cdn.example.com",
+                plainText: "https://cdn.example.com/a.webp",
+                previewMeta: PreviewMetadata(linkURL: "https://cdn.example.com/a.webp", linkDomain: "cdn.example.com"),
+                representations: [
+                    ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("https://cdn.example.com/a.webp".utf8)),
+                    ClipRepresentationInput(uti: "org.webmproject.webp", data: Data([0x52, 0x49, 0x46, 0x46]))
+                ],
+                timestamp: 2000
+            ))
+            _ = try db.upsertClip(NewClipPayload(
+                contentHash: "legacy-pdf-file",
+                contentType: .file,
+                title: "Report.pdf",
+                plainText: "/tmp/Report.pdf",
+                previewMeta: PreviewMetadata(filePaths: ["/tmp/Report.pdf"], fileCount: 1),
+                representations: [ClipRepresentationInput(uti: "public.file-url", data: Data("file:///tmp/Report.pdf".utf8))],
+                timestamp: 3000
+            ))
+        }
+
+        // Rewind v3 migration marker so re-opening DatabaseManager runs v3_reclassify_images
+        let dbPath = dir.appendingPathComponent("clio.sqlite").path
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        proc.arguments = [dbPath, "DELETE FROM grdb_migrations WHERE identifier = 'v3_reclassify_images';"]
+        try proc.run()
+        proc.waitUntilExit()
+        try assertEqual(proc.terminationStatus, 0, "sqlite3 rewind failed")
+
+        // 2. Re-open DatabaseManager -> triggers v3_reclassify_images
+        let dbAfter = try DatabaseManager(baseDirectory: dir)
+        let images = try dbAfter.fetchHistory(limit: 20, offset: 0, contentType: .image)
+        let files = try dbAfter.fetchHistory(limit: 20, offset: 0, contentType: .file)
+
+        try assertEqual(images.count, 2, "Expected both legacy image file and composite browser image to be reclassified as .image")
+        try assertEqual(files.count, 1, "Expected PDF file to remain .file")
+        try assertEqual(files[0].title, "Report.pdf")
     })
 ]
 

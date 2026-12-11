@@ -79,4 +79,114 @@ struct ClipCaptureTests {
         #expect(plain.contentType == .text)
         #expect(plain.previewMeta.charCount == 12)
     }
+
+    @Test("ContentClassifier classifies single image files and composite image copies as image")
+    func imageClassificationCoverage() {
+        // Single image files (PNG/WebP/HEIC/GIF/JPEG) -> .image while preserving filePaths
+        for (path, expectedFmt) in [
+            ("/tmp/screenshot.png", "PNG"),
+            ("/tmp/photo.webp", "WebP"),
+            ("/tmp/IMG_001.HEIC", "HEIC"),
+            ("/tmp/anim.gif", "GIF"),
+            ("/tmp/pic.jpg", "JPEG")
+        ] {
+            let res = ContentClassifier.classify(
+                plainText: nil,
+                hasImage: false,
+                fileURLs: [URL(fileURLWithPath: path)]
+            )
+            #expect(res.contentType == .image)
+            #expect(res.previewMeta.filePaths == [path])
+            #expect(res.previewMeta.imageFormat == expectedFmt)
+        }
+
+        // Multiple files remain .file
+        let multiFiles = ContentClassifier.classify(
+            plainText: nil,
+            fileURLs: [URL(fileURLWithPath: "/tmp/a.png"), URL(fileURLWithPath: "/tmp/b.png")]
+        )
+        #expect(multiFiles.contentType == .file)
+
+        // Browser "Copy Image": image bytes + URL plainText + <img> HTML -> .image
+        let browserImg = ContentClassifier.classify(
+            plainText: "https://cdn.example.com/hero.webp",
+            hasHTML: true,
+            htmlContent: "<img src=\"https://cdn.example.com/hero.webp\" alt=\"hero\">",
+            hasImage: true,
+            imageFormat: "WebP"
+        )
+        #expect(browserImg.contentType == .image)
+        #expect(browserImg.previewMeta.imageFormat == "WebP")
+
+        // IM / screenshot tool: image bytes + filename plainText -> .image
+        let namedImg = ContentClassifier.classify(
+            plainText: "CleanShot 2026-04-01 at 10.20.30.png",
+            hasImage: true,
+            imageFormat: "PNG"
+        )
+        #expect(namedImg.contentType == .image)
+
+        // Rich document with RTF + rendered image preview stays .rtf
+        let rtfDoc = ContentClassifier.classify(
+            plainText: "Quarterly Revenue Summary",
+            hasRTF: true,
+            hasImage: true,
+            imageFormat: "TIFF"
+        )
+        #expect(rtfDoc.contentType == .rtf)
+    }
+
+    @Test("PasteExecutor suppresses simulated Cmd+V on Finder Desktop while preserving normal apps and Finder inputs")
+    func desktopPasteSuppression() {
+        // Finder Desktop (no standard window focused) -> suppress Cmd+V
+        let desktop = PasteTargetContext(
+            bundleIdentifier: "com.apple.finder",
+            focusedElementRole: "AXGroup",
+            focusedWindowRole: nil,
+            focusedWindowSubrole: nil,
+            hasStandardWindowForFocusedElement: false
+        )
+        #expect(PasteExecutor.shouldSuppressSimulatedPaste(for: desktop) == true)
+
+        // Finder Desktop when another Finder window exists in background -> still suppress
+        let desktopWithBgWindow = PasteTargetContext(
+            bundleIdentifier: "com.apple.finder",
+            focusedElementRole: "AXScrollArea",
+            focusedWindowRole: "AXWindow",
+            focusedWindowSubrole: "AXStandardWindow",
+            hasStandardWindowForFocusedElement: false
+        )
+        #expect(PasteExecutor.shouldSuppressSimulatedPaste(for: desktopWithBgWindow) == true)
+
+        // Finder renaming a file on Desktop -> allow Cmd+V
+        let finderRename = PasteTargetContext(
+            bundleIdentifier: "com.apple.finder",
+            focusedElementRole: "AXTextField",
+            hasStandardWindowForFocusedElement: false
+        )
+        #expect(PasteExecutor.shouldSuppressSimulatedPaste(for: finderRename) == false)
+
+        // Finder search field -> allow Cmd+V
+        let finderSearch = PasteTargetContext(
+            bundleIdentifier: "com.apple.finder",
+            focusedElementRole: "AXTextField",
+            focusedElementSubrole: "AXSearchField",
+            hasStandardWindowForFocusedElement: true
+        )
+        #expect(PasteExecutor.shouldSuppressSimulatedPaste(for: finderSearch) == false)
+
+        // Standard Finder folder window -> allow Cmd+V
+        let finderFolder = PasteTargetContext(
+            bundleIdentifier: "com.apple.finder",
+            focusedElementRole: "AXOutline",
+            focusedWindowRole: "AXWindow",
+            focusedWindowSubrole: "AXStandardWindow",
+            hasStandardWindowForFocusedElement: true
+        )
+        #expect(PasteExecutor.shouldSuppressSimulatedPaste(for: finderFolder) == false)
+
+        // Regular apps (Safari, Notes, Terminal, etc.) -> always allow Cmd+V
+        let safari = PasteTargetContext(bundleIdentifier: "com.apple.Safari")
+        #expect(PasteExecutor.shouldSuppressSimulatedPaste(for: safari) == false)
+    }
 }

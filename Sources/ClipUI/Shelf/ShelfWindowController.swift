@@ -402,7 +402,7 @@ public final class ShelfWindowController: NSObject {
         setContentTypeFilter(nil)
     }
 
-    private func setContentTypeFilter(_ type: ContentType?) {
+    public func setContentTypeFilter(_ type: ContentType?) {
         selectedContentType = type
         if let type {
             activeFilterChip.title = "\(type.displayName) ×"
@@ -411,6 +411,13 @@ public final class ShelfWindowController: NSObject {
             activeFilterGlass.isHidden = true
         }
         selectedIndex = 0
+        reloadItems()
+    }
+
+    public func selectPinboard(id boardID: String?) {
+        selectedPinboardID = boardID
+        selectedIndex = 0
+        pinboardTabBar.updateSelection(selectedPinboardID: boardID)
         reloadItems()
     }
 
@@ -501,22 +508,45 @@ public final class ShelfWindowController: NSObject {
         }
     }
 
+    public var currentPinboardID: String? { selectedPinboardID }
+    public var currentContentTypeFilter: ContentType? { selectedContentType }
+    public var currentSearchQuery: String { searchQuery }
+    public var currentSelectedIndex: Int { selectedIndex }
+
+    /// Resets transient panel state so every open lands cleanly in "剪贴板历史".
+    public func resetStateForOpen() {
+        selectedPinboardID = nil
+        selectedContentType = nil
+        activeFilterGlass.isHidden = true
+
+        searchQuery = ""
+        searchField.stringValue = ""
+        isSearchExpanded = false
+        searchWidthConstraint?.constant = 0
+        searchPillGlass.alphaValue = 0
+        searchPillGlass.isHidden = true
+
+        isCommandHeld = false
+        selectedIndex = 1
+    }
+
     public func show() {
         if let front = NSWorkspace.shared.frontmostApplication,
            front.bundleIdentifier != Bundle.main.bundleIdentifier {
             previousFrontmostApp = front
         }
 
-        isCommandHeld = false
+        resetStateForOpen()
         reloadPinboards()
         // Default to the 2nd item (index 1) on every open, while keeping viewport anchored at the very start (1st card fully visible on left)
-        selectedIndex = 1
         reloadItems()
         if !items.isEmpty {
             let targetIdx = items.count >= 2 ? 1 : 0
             selectItem(at: targetIdx, scrollToVisible: false, animated: false)
             scrollView.contentView.scroll(to: .zero)
             scrollView.reflectScrolledClipView(scrollView.contentView)
+        } else {
+            selectedIndex = 0
         }
 
         let screen = targetScreen()
@@ -971,7 +1001,7 @@ public final class ShelfWindowController: NSObject {
             menu.addItem(editItem)
         }
 
-        if item.contentType == .file, let paths = item.previewMeta.filePaths, !paths.isEmpty {
+        if let paths = item.previewMeta.filePaths, !paths.isEmpty {
             let reveal = NSMenuItem(title: "在 Finder 中显示", action: #selector(ctxRevealInFinder(_:)), keyEquivalent: "")
             reveal.target = self
             reveal.representedObject = paths
@@ -1193,7 +1223,7 @@ extension ShelfWindowController: NSCollectionViewDataSource, NSCollectionViewDel
         let idx = indexPath.item
         if idx < items.count {
             let item = items[idx]
-            let itemPinboardColorHex = pinnedBoardByItemID[item.id]?.colorHex
+            let itemPinboardColorHex = (selectedPinboardID != nil) ? pinnedBoardByItemID[item.id]?.colorHex : nil
             cell.configure(
                 with: item,
                 index: idx,

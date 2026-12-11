@@ -6,16 +6,19 @@ import Foundation
 import os
 
 public final class PasteboardMonitor: @unchecked Sendable {
-    private static let allowedUTIs: [NSPasteboard.PasteboardType] = [
-        NSPasteboard.PasteboardType("public.utf8-plain-text"),
-        NSPasteboard.PasteboardType("public.rtf"),
-        NSPasteboard.PasteboardType("public.html"),
-        NSPasteboard.PasteboardType("public.png"),
-        NSPasteboard.PasteboardType("public.tiff"),
-        NSPasteboard.PasteboardType("public.jpeg"),
-        NSPasteboard.PasteboardType("public.file-url"),
-        NSPasteboard.PasteboardType("public.url")
-    ]
+    private static let allowedUTIs: [NSPasteboard.PasteboardType] = {
+        var types: [NSPasteboard.PasteboardType] = [
+            NSPasteboard.PasteboardType("public.utf8-plain-text"),
+            NSPasteboard.PasteboardType("public.rtf"),
+            NSPasteboard.PasteboardType("public.html")
+        ]
+        types.append(contentsOf: ImageTypeSupport.preferredImageUTIs.map { NSPasteboard.PasteboardType($0) })
+        types.append(contentsOf: [
+            NSPasteboard.PasteboardType("public.file-url"),
+            NSPasteboard.PasteboardType("public.url")
+        ])
+        return types
+    }()
 
     private static let promisedUTI = "com.apple.pasteboard.promised-file-url"
 
@@ -127,16 +130,22 @@ public final class PasteboardMonitor: @unchecked Sendable {
             return
         }
 
-        // Skip promised-only drags to avoid blocking source app
-        if rawTypes.contains(Self.promisedUTI) && !rawTypes.contains("public.file-url") && !rawTypes.contains("public.utf8-plain-text") {
+        // Skip promised-only drags to avoid blocking source app, unless direct file/text/image data is already present
+        let hasAnyImageUTI = rawTypes.contains(where: { ImageTypeSupport.isImageUTI($0) })
+        if rawTypes.contains(Self.promisedUTI)
+            && !rawTypes.contains("public.file-url")
+            && !rawTypes.contains("public.utf8-plain-text")
+            && !hasAnyImageUTI {
             return
         }
 
         // Capture representations from pasteboard
         var representations: [ClipRepresentationInput] = []
+        var capturedUTIs = Set<String>()
         var plainText: String?
         var hasRTF = false
         var hasHTML = false
+        var htmlContent: String?
         var primaryImageData: Data?
         var primaryImageFormat: String?
         var fileURLs: [URL] = []
@@ -149,12 +158,13 @@ public final class PasteboardMonitor: @unchecked Sendable {
         }
 
         for allowedType in Self.allowedUTIs {
-            guard rawTypes.contains(allowedType.rawValue) else { continue }
+            let uti = allowedType.rawValue
+            guard rawTypes.contains(uti) else { continue }
             guard let data = pb.data(forType: allowedType), !data.isEmpty else { continue }
             guard data.count <= ClioConstants.maxSingleRepresentationBytes else { continue }
 
-            let uti = allowedType.rawValue
             representations.append(ClipRepresentationInput(uti: uti, data: data))
+            capturedUTIs.insert(uti)
 
             switch uti {
             case "public.utf8-plain-text":
@@ -163,23 +173,25 @@ public final class PasteboardMonitor: @unchecked Sendable {
                 hasRTF = true
             case "public.html":
                 hasHTML = true
-            case "public.png":
-                if primaryImageData == nil {
-                    primaryImageData = data
-                    primaryImageFormat = "PNG"
-                }
-            case "public.jpeg":
-                if primaryImageData == nil {
-                    primaryImageData = data
-                    primaryImageFormat = "JPEG"
-                }
-            case "public.tiff":
-                if primaryImageData == nil {
-                    primaryImageData = data
-                    primaryImageFormat = "TIFF"
-                }
+                htmlContent = String(data: data, encoding: .utf8)
             default:
-                break
+                if ImageTypeSupport.isImageUTI(uti), primaryImageData == nil {
+                    primaryImageData = data
+                    primaryImageFormat = ImageTypeSupport.formatName(forUTI: uti)
+                }
+            }
+        }
+
+        // Capture any additional raster image UTIs not in the static list (e.g. legacy/app-specific image UTIs)
+        for rawUTI in rawTypes where !capturedUTIs.contains(rawUTI) && ImageTypeSupport.isImageUTI(rawUTI) {
+            let pbType = NSPasteboard.PasteboardType(rawUTI)
+            guard let data = pb.data(forType: pbType), !data.isEmpty else { continue }
+            guard data.count <= ClioConstants.maxSingleRepresentationBytes else { continue }
+            representations.append(ClipRepresentationInput(uti: rawUTI, data: data))
+            capturedUTIs.insert(rawUTI)
+            if primaryImageData == nil {
+                primaryImageData = data
+                primaryImageFormat = ImageTypeSupport.formatName(forUTI: rawUTI)
             }
         }
 
@@ -206,6 +218,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
         let capturedPlainText = plainText
         let capturedHasRTF = hasRTF
         let capturedHasHTML = hasHTML
+        let capturedHTMLContent = htmlContent
         let capturedImageData = primaryImageData
         let capturedImageFormat = primaryImageFormat
         let capturedFileURLs = fileURLs
@@ -218,6 +231,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
                 plainText: capturedPlainText,
                 hasRTF: capturedHasRTF,
                 hasHTML: capturedHasHTML,
+                htmlContent: capturedHTMLContent,
                 imageData: capturedImageData,
                 imageFormat: capturedImageFormat,
                 fileURLs: capturedFileURLs,
@@ -233,6 +247,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
         plainText: String?,
         hasRTF: Bool,
         hasHTML: Bool,
+        htmlContent: String?,
         imageData: Data?,
         imageFormat: String?,
         fileURLs: [URL],
@@ -242,27 +257,46 @@ public final class PasteboardMonitor: @unchecked Sendable {
     ) {
         let accentHex = AppIconColorExtractor.shared.dominantAccentHex(forBundleID: bundleID)
 
+        // If a single local image file was copied without raw raster bytes on the pasteboard,
+        // load its image bytes off the main thread so thumbnails, dimensions, pixel hash & OCR work seamlessly.
+        var resolvedImageData = imageData
+        var resolvedImageFormat = imageFormat
+        if resolvedImageData == nil,
+           fileURLs.count == 1,
+           let singleURL = fileURLs.first,
+           ImageTypeSupport.isImageFileURL(singleURL),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: singleURL.path),
+           let fileSize = attrs[.size] as? Int,
+           fileSize > 0, fileSize <= ClioConstants.maxSingleRepresentationBytes,
+           let diskData = try? Data(contentsOf: singleURL) {
+            resolvedImageData = diskData
+            if resolvedImageFormat == nil {
+                resolvedImageFormat = ImageTypeSupport.formatName(forFileExtension: singleURL.pathExtension)
+            }
+        }
+
         let classification = ContentClassifier.classify(
             plainText: plainText,
             hasRTF: hasRTF,
             hasHTML: hasHTML,
-            hasImage: imageData != nil,
-            imageFormat: imageFormat,
+            htmlContent: htmlContent,
+            hasImage: resolvedImageData != nil,
+            imageFormat: resolvedImageFormat,
             fileURLs: fileURLs,
             sourceAccentHex: accentHex
         )
 
         let policy = deduplicationPolicyProvider()
         var previewMeta = classification.previewMeta
-        if classification.contentType == .image, let imageData {
-            previewMeta.imagePixelHash = ImagePixelHasher.pixelHash(from: imageData)
+        if classification.contentType == .image, let resolvedImageData {
+            previewMeta.imagePixelHash = ImagePixelHasher.pixelHash(from: resolvedImageData)
         }
 
         let contentHash = computeContentHash(
             contentType: classification.contentType,
             plainText: classification.plainText,
             fileURLs: fileURLs,
-            imageData: imageData,
+            imageData: resolvedImageData,
             representations: representations
         )
 
@@ -273,7 +307,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
             filePaths: fileURLs.map(\.path),
             imagePixelHash: previewMeta.imagePixelHash,
             fallbackHash: contentHash,
-            fallbackData: imageData ?? representations.first?.data,
+            fallbackData: resolvedImageData ?? representations.first?.data,
             policy: policy
         )
 
@@ -287,7 +321,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
             sourceAppName: appName,
             previewMeta: previewMeta,
             representations: representations,
-            imageDataForThumbnail: classification.contentType == .image ? imageData : nil,
+            imageDataForThumbnail: classification.contentType == .image ? resolvedImageData : nil,
             timestamp: timestamp
         )
 
@@ -296,8 +330,8 @@ public final class PasteboardMonitor: @unchecked Sendable {
             onClipCaptured?(result)
 
             if !result.wasDeduplicated {
-                if classification.contentType == .image, let imageData {
-                    ocrService?.enqueueOCR(for: result.item, imageData: imageData)
+                if classification.contentType == .image, let resolvedImageData {
+                    ocrService?.enqueueOCR(for: result.item, imageData: resolvedImageData)
                 }
                 if classification.contentType == .link,
                    let urlString = classification.previewMeta.linkURL,

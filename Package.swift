@@ -75,7 +75,8 @@ let package = Package(
                 "ClipCore",
                 "ClipStorage",
                 "ClipCapture",
-                "ClipEnrichment"
+                "ClipEnrichment",
+                "ClipUI"
             ],
             path: "Sources/ClioTestRunner"
         ),
@@ -85,7 +86,8 @@ let package = Package(
                 "ClipCore",
                 "ClipStorage",
                 "ClipCapture",
-                "ClipEnrichment"
+                "ClipEnrichment",
+                "ClipUI"
             ],
             path: "Tests/ClioTests"
         )

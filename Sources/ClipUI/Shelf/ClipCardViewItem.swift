@@ -67,10 +67,6 @@ private final class CheckerboardView: NSView {
 public final class ClipCardViewItem: NSCollectionViewItem {
     public static let identifier = NSUserInterfaceItemIdentifier("ClipCardViewItem")
 
-    private static let imageFileExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "webp", "gif", "heic", "tiff", "tif", "bmp"
-    ]
-
     private static let cardSurfaceColor = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             ? NSColor(srgbRed: 0.141, green: 0.141, blue: 0.149, alpha: 1.0) // #242426
@@ -149,6 +145,35 @@ public final class ClipCardViewItem: NSCollectionViewItem {
     public var onDoubleClick: (() -> Void)?
     public var onContextMenu: ((NSEvent) -> NSMenu?)?
 
+    public struct CardLayoutSnapshot: Sendable {
+        public let cardFrame: NSRect
+        public let headerFrame: NSRect
+        public let bodyFrame: NSRect
+        public let imageCheckerboardFrame: NSRect
+        public let headerHidden: Bool
+        public let timeHidden: Bool
+        public let appIconHidden: Bool
+        public let typeText: String
+        public let timeText: String
+        public let hasAppIcon: Bool
+    }
+
+    public func layoutSnapshot() -> CardLayoutSnapshot {
+        view.layoutSubtreeIfNeeded()
+        return CardLayoutSnapshot(
+            cardFrame: cardContainer.frame,
+            headerFrame: headerView.frame,
+            bodyFrame: bodyContainer.frame,
+            imageCheckerboardFrame: imageCheckerboard.frame,
+            headerHidden: headerView.isHidden,
+            timeHidden: timeLabel.isHidden,
+            appIconHidden: appIconBadge.isHidden,
+            typeText: typeLabel.stringValue,
+            timeText: timeLabel.stringValue,
+            hasAppIcon: appIconView.image != nil
+        )
+    }
+
     public override func loadView() {
         let root = CardRootView(frame: NSRect(x: 0, y: 0, width: 232, height: 230))
         root.wantsLayer = true
@@ -210,9 +235,17 @@ public final class ClipCardViewItem: NSCollectionViewItem {
             selectionRingView.trailingAnchor.constraint(equalTo: shadowWrapper.trailingAnchor)
         ])
 
+        // MARK: Body container (added before headerView and strictly clipped so body/image views can never cover the header)
+        bodyContainer.wantsLayer = true
+        bodyContainer.layer?.masksToBounds = true
+        bodyContainer.clipsToBounds = true
+        bodyContainer.translatesAutoresizingMaskIntoConstraints = false
+        cardContainer.addSubview(bodyContainer)
+
         // MARK: Header (History: 48pt with source App Logo + time; Pinboard: 42pt unified board-color decoupled header)
         headerView.wantsLayer = true
         headerView.layer?.masksToBounds = true
+        headerView.clipsToBounds = true
         headerView.translatesAutoresizingMaskIntoConstraints = false
         cardContainer.addSubview(headerView)
 
@@ -223,6 +256,7 @@ public final class ClipCardViewItem: NSCollectionViewItem {
 
         timeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         timeLabel.textColor = NSColor.white.withAlphaComponent(0.84)
+        timeLabel.lineBreakMode = .byTruncatingTail
         timeLabel.translatesAutoresizingMaskIntoConstraints = false
 
         appIconBadge.wantsLayer = true
@@ -238,11 +272,6 @@ public final class ClipCardViewItem: NSCollectionViewItem {
         headerView.addSubview(typeLabel)
         headerView.addSubview(timeLabel)
         headerView.addSubview(appIconBadge)
-
-        // MARK: Body container
-        bodyContainer.wantsLayer = true
-        bodyContainer.translatesAutoresizingMaskIntoConstraints = false
-        cardContainer.addSubview(bodyContainer)
 
         // 1. Text / Code
         textPreviewLabel.maximumNumberOfLines = 8
@@ -260,11 +289,18 @@ public final class ClipCardViewItem: NSCollectionViewItem {
         bodyContainer.addSubview(bottomMetaLabel)
 
         // 2. Image with checkerboard + reliable aspect-fit NSImageView + dimension pill
+        imageCheckerboard.wantsLayer = true
+        imageCheckerboard.layer?.masksToBounds = true
+        imageCheckerboard.clipsToBounds = true
         imageCheckerboard.translatesAutoresizingMaskIntoConstraints = false
         bodyContainer.addSubview(imageCheckerboard)
 
         imagePreviewView.imageScaling = .scaleProportionallyUpOrDown
         imagePreviewView.imageAlignment = .alignCenter
+        imagePreviewView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        imagePreviewView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        imagePreviewView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        imagePreviewView.setContentHuggingPriority(.defaultLow, for: .vertical)
         imagePreviewView.translatesAutoresizingMaskIntoConstraints = false
         imageCheckerboard.addSubview(imagePreviewView)
 
@@ -310,6 +346,10 @@ public final class ClipCardViewItem: NSCollectionViewItem {
 
         fileImagePreviewView.imageScaling = .scaleProportionallyUpOrDown
         fileImagePreviewView.imageAlignment = .alignCenter
+        fileImagePreviewView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        fileImagePreviewView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        fileImagePreviewView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        fileImagePreviewView.setContentHuggingPriority(.defaultLow, for: .vertical)
         fileImagePreviewView.translatesAutoresizingMaskIntoConstraints = false
         bodyContainer.addSubview(fileImagePreviewView)
 
@@ -327,6 +367,10 @@ public final class ClipCardViewItem: NSCollectionViewItem {
 
         linkThumbView.imageScaling = .scaleProportionallyUpOrDown
         linkThumbView.imageAlignment = .alignCenter
+        linkThumbView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        linkThumbView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        linkThumbView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        linkThumbView.setContentHuggingPriority(.defaultLow, for: .vertical)
         linkThumbView.translatesAutoresizingMaskIntoConstraints = false
         linkOGContainer.addSubview(linkThumbView)
 
@@ -782,7 +826,12 @@ public final class ClipCardViewItem: NSCollectionViewItem {
             timeLabel.isHidden = false
             appIconBadge.isHidden = false
 
-            timeLabel.stringValue = Self.relativeTimeString(from: item.lastCopiedAt)
+            let relTime = Self.relativeTimeString(from: item.lastCopiedAt)
+            if let appName = item.sourceAppName?.trimmingCharacters(in: .whitespacesAndNewlines), !appName.isEmpty {
+                timeLabel.stringValue = "\(relTime) · \(appName)"
+            } else {
+                timeLabel.stringValue = relTime
+            }
             let liveHex = AppIconColorExtractor.shared.dominantAccentHex(forBundleID: item.sourceBundleID)
             let headerColor = Self.color(fromHex: liveHex ?? meta.sourceAccentHex) ?? NSColor(srgbRed: 0.478, green: 0.478, blue: 0.502, alpha: 1.0)
             headerView.layer?.backgroundColor = headerColor.cgColor
@@ -848,17 +897,18 @@ public final class ClipCardViewItem: NSCollectionViewItem {
 
             let expectedID = item.id
             let thumbPath = item.thumbnailPath
+            let fallbackFilePath = meta.filePaths?.first
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 var loadedImage: NSImage?
+                var filePixels: (Int, Int)?
                 // 1. Try fast pre-generated 480px thumbnail first
                 if let thumbPath {
                     let url = storage.thumbnailURL(for: thumbPath)
                     loadedImage = NSImage(contentsOf: url)
                 }
-                // 2. Fallback: load directly from stored image representations (PNG / JPEG / TIFF)
+                // 2. Fallback: load directly from stored image representations (PNG / JPEG / WebP / HEIC / GIF / TIFF / ...)
                 if loadedImage == nil, let reps = try? storage.fetchRepresentations(forItemID: expectedID) {
-                    let orderedUTIs = ["public.png", "public.jpeg", "public.tiff"]
-                    for uti in orderedUTIs {
+                    for uti in ImageTypeSupport.preferredImageUTIs {
                         if let rep = reps.first(where: { $0.uti == uti }),
                            let data = try? storage.loadRepresentationData(rep),
                            let img = Self.downsampledImage(from: data, maxPixelSize: 480) ?? NSImage(data: data) {
@@ -866,8 +916,30 @@ public final class ClipCardViewItem: NSCollectionViewItem {
                             break
                         }
                     }
+                    if loadedImage == nil,
+                       let rep = reps.first(where: { ImageTypeSupport.isImageUTI($0.uti) }),
+                       let data = try? storage.loadRepresentationData(rep),
+                       let img = Self.downsampledImage(from: data, maxPixelSize: 480) ?? NSImage(data: data) {
+                        loadedImage = img
+                    }
                 }
-                let decodedPixels: (Int, Int)? = {
+                // 3. Fallback: single local image file classified as `.image` (e.g. migrated or copied from Finder)
+                if loadedImage == nil,
+                   let fallbackFilePath,
+                   ImageTypeSupport.isImageFilePath(fallbackFilePath),
+                   FileManager.default.fileExists(atPath: fallbackFilePath) {
+                    let url = URL(fileURLWithPath: fallbackFilePath)
+                    loadedImage = Self.downsampledImage(fromFileURL: url, maxPixelSize: 480) ?? NSImage(contentsOf: url)
+                    if knownW <= 0 || knownH <= 0,
+                       let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                       let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                       let pw = props[kCGImagePropertyPixelWidth] as? Int,
+                       let ph = props[kCGImagePropertyPixelHeight] as? Int,
+                       pw > 0, ph > 0 {
+                        filePixels = (pw, ph)
+                    }
+                }
+                let decodedPixels: (Int, Int)? = filePixels ?? {
                     guard knownW <= 0 || knownH <= 0,
                           let cg = loadedImage?.cgImage(forProposedRect: nil, context: nil, hints: nil),
                           cg.width > 0, cg.height > 0 else {
@@ -978,8 +1050,7 @@ public final class ClipCardViewItem: NSCollectionViewItem {
     // MARK: - Image & Typography Helpers
 
     private static func isImageFilePath(_ path: String) -> Bool {
-        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
-        return imageFileExtensions.contains(ext)
+        ImageTypeSupport.isImageFilePath(path)
     }
 
     nonisolated private static func downsampledImage(from data: Data, maxPixelSize: Int) -> NSImage? {

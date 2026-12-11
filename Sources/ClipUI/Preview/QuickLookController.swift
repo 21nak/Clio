@@ -75,11 +75,10 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
         // 2. Image: materialize full resolution representation
         if item.contentType == .image {
             if let reps = try? storage.fetchRepresentations(forItemID: item.id) {
-                let orderedUTIs = ["public.png", "public.jpeg", "public.tiff"]
-                for targetUTI in orderedUTIs {
+                for targetUTI in ImageTypeSupport.preferredImageUTIs {
                     if let rep = reps.first(where: { $0.uti == targetUTI }),
                        let data = try? storage.loadRepresentationData(rep) {
-                        let ext = targetUTI == "public.jpeg" ? "jpg" : (targetUTI == "public.tiff" ? "tiff" : "png")
+                        let ext = ImageTypeSupport.fileExtension(forUTI: targetUTI)
                         let fileURL = tempDir.appendingPathComponent("\(item.id).\(ext)")
                         if (try? data.write(to: fileURL, options: .atomic)) != nil {
                             tempFileURL = fileURL
@@ -87,6 +86,19 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
                         }
                     }
                 }
+                if let rep = reps.first(where: { ImageTypeSupport.isImageUTI($0.uti) }),
+                   let data = try? storage.loadRepresentationData(rep) {
+                    let ext = ImageTypeSupport.fileExtension(forUTI: rep.uti)
+                    let fileURL = tempDir.appendingPathComponent("\(item.id).\(ext)")
+                    if (try? data.write(to: fileURL, options: .atomic)) != nil {
+                        tempFileURL = fileURL
+                        return fileURL
+                    }
+                }
+            }
+            if let firstPath = item.previewMeta.filePaths?.first,
+               FileManager.default.fileExists(atPath: firstPath) {
+                return URL(fileURLWithPath: firstPath)
             }
             if let thumb = item.thumbnailPath {
                 return storage.thumbnailURL(for: thumb)

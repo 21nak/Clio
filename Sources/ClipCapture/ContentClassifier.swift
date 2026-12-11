@@ -25,6 +25,7 @@ public enum ContentClassifier {
         plainText: String?,
         hasRTF: Bool = false,
         hasHTML: Bool = false,
+        htmlContent: String? = nil,
         hasImage: Bool = false,
         imageFormat: String? = nil,
         fileURLs: [URL] = [],
@@ -32,11 +33,27 @@ public enum ContentClassifier {
     ) -> ClassificationResult {
         var meta = PreviewMetadata(sourceAccentHex: sourceAccentHex)
 
-        // 1. Files take precedence when file URLs are present
+        // 1. Files: a single local image file is classified as `.image` (while keeping filePaths for paste/reveal);
+        //    multiple files or non-image files remain `.file`.
         if !fileURLs.isEmpty {
             let paths = fileURLs.map(\.path)
             meta.filePaths = paths
             meta.fileCount = paths.count
+
+            if fileURLs.count == 1,
+               let singleURL = fileURLs.first,
+               ImageTypeSupport.isImageFileURL(singleURL) {
+                let format = imageFormat ?? ImageTypeSupport.formatName(forFileExtension: singleURL.pathExtension)
+                meta.imageFormat = format
+                let fileName = singleURL.lastPathComponent.isEmpty ? "图片 (\(format))" : singleURL.lastPathComponent
+                return ClassificationResult(
+                    contentType: .image,
+                    title: fileName,
+                    plainText: nil,
+                    previewMeta: meta
+                )
+            }
+
             let firstName = fileURLs.first?.lastPathComponent ?? "文件"
             let title = paths.count > 1 ? "\(firstName) 等 \(paths.count) 个文件" : firstName
             let textFallback = plainText ?? paths.joined(separator: "\n")
@@ -48,13 +65,24 @@ public enum ContentClassifier {
             )
         }
 
-        // 2. Pure image (no meaningful text)
+        // 2. Image: pure image OR composite image pasteboard (e.g. browser/IM "Copy Image" with URL, filename, or <img> HTML)
         let trimmed = plainText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if hasImage && trimmed.isEmpty {
-            meta.imageFormat = imageFormat ?? "PNG"
+        if hasImage && (trimmed.isEmpty || (!hasRTF && isAccompanyingImageText(trimmed, hasHTML: hasHTML, htmlContent: htmlContent))) {
+            let format = imageFormat ?? "PNG"
+            meta.imageFormat = format
+            if !trimmed.isEmpty, let url = parseWebURL(trimmed) {
+                meta.linkURL = url.absoluteString
+                meta.linkDomain = url.host
+            }
+            let title: String
+            if !trimmed.isEmpty, looksLikeImageFileNameOrPath(trimmed) {
+                title = URL(fileURLWithPath: trimmed).lastPathComponent
+            } else {
+                title = "图片 (\(format))"
+            }
             return ClassificationResult(
                 contentType: .image,
-                title: "图片 (\(meta.imageFormat ?? "PNG"))",
+                title: title,
                 plainText: nil,
                 previewMeta: meta
             )
@@ -290,6 +318,46 @@ public enum ContentClassifier {
         }
 
         return score >= 3
+    }
+
+    private static func isAccompanyingImageText(_ trimmed: String, hasHTML: Bool, htmlContent: String?) -> Bool {
+        if trimmed.isEmpty { return true }
+
+        // Browser / IM "Copy Image" often puts the image URL as plain text alongside image bytes
+        if !trimmed.contains(where: \.isNewline), parseWebURL(trimmed) != nil {
+            return true
+        }
+
+        // Screenshot tools / Preview / Finder / IM often include the image filename or path as plain text
+        if looksLikeImageFileNameOrPath(trimmed) {
+            return true
+        }
+
+        // HTML snippet wrapping an <img> tag (e.g. Chrome/Safari/Electron Copy Image) with short alt/caption text
+        if let html = htmlContent?.lowercased(), html.contains("<img"),
+           !trimmed.contains(where: \.isNewline), trimmed.count <= 200 {
+            return true
+        }
+
+        // Short single-line caption/label accompanying raw image bytes without RTF/HTML document
+        if !hasHTML,
+           !trimmed.contains(where: \.isNewline),
+           trimmed.count <= 120,
+           parseColor(trimmed) == nil,
+           !looksLikeCode(trimmed) {
+            return true
+        }
+
+        return false
+    }
+
+    private static func looksLikeImageFileNameOrPath(_ text: String) -> Bool {
+        guard !text.contains(where: \.isNewline), text.count <= 512 else { return false }
+        let cleaned = text.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        if let url = URL(string: cleaned), url.isFileURL {
+            return ImageTypeSupport.isImageFileURL(url)
+        }
+        return ImageTypeSupport.isImageFilePath(cleaned)
     }
 
     private static func makeTitle(from text: String) -> String {

@@ -1,3 +1,4 @@
+import ClipCore
 import Foundation
 import GRDB
 
@@ -144,6 +145,59 @@ enum SchemaMigrations {
 
                 INSERT INTO clip_items_fts(clip_items_fts) VALUES('rebuild');
                 """)
+        }
+
+        migrator.registerMigration("v3_reclassify_images") { db in
+            // 1. Reclassify single-image-file entries previously stored as `.file`
+            let fileRows = try Row.fetchAll(
+                db,
+                sql: "SELECT id, preview_meta_json FROM clip_items WHERE content_type = 'file'"
+            )
+            for row in fileRows {
+                let id: String = row["id"]
+                let metaJSON: String? = row["preview_meta_json"]
+                var meta = PreviewMetadata.fromJSONString(metaJSON)
+                if let paths = meta.filePaths,
+                   paths.count == 1,
+                   let singlePath = paths.first,
+                   ImageTypeSupport.isImageFilePath(singlePath) {
+                    if meta.imageFormat == nil {
+                        let ext = URL(fileURLWithPath: singlePath).pathExtension
+                        meta.imageFormat = ImageTypeSupport.formatName(forFileExtension: ext)
+                    }
+                    try db.execute(
+                        sql: "UPDATE clip_items SET content_type = 'image', preview_meta_json = ? WHERE id = ?",
+                        arguments: [meta.toJSONString(), id]
+                    )
+                }
+            }
+
+            // 2. Reclassify composite image copies (e.g. browser/IM Copy Image) previously stored as text/html/link
+            let candidateRows = try Row.fetchAll(
+                db,
+                sql: "SELECT id, preview_meta_json FROM clip_items WHERE content_type IN ('text', 'html', 'link')"
+            )
+            for row in candidateRows {
+                let id: String = row["id"]
+                let utis = try String.fetchAll(
+                    db,
+                    sql: "SELECT uti FROM clip_representations WHERE item_id = ?",
+                    arguments: [id]
+                )
+                guard !utis.contains("public.rtf"),
+                      let imageUTI = utis.first(where: { ImageTypeSupport.isImageUTI($0) }) else {
+                    continue
+                }
+                let metaJSON: String? = row["preview_meta_json"]
+                var meta = PreviewMetadata.fromJSONString(metaJSON)
+                if meta.imageFormat == nil {
+                    meta.imageFormat = ImageTypeSupport.formatName(forUTI: imageUTI)
+                }
+                try db.execute(
+                    sql: "UPDATE clip_items SET content_type = 'image', preview_meta_json = ? WHERE id = ?",
+                    arguments: [meta.toJSONString(), id]
+                )
+            }
         }
 
         return migrator
