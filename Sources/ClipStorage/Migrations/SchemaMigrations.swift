@@ -200,6 +200,32 @@ enum SchemaMigrations {
             }
         }
 
+        migrator.registerMigration("v4_pinyin_search") { db in
+            try db.execute(sql: """
+                CREATE TABLE clip_pinyin (
+                    item_id TEXT PRIMARY KEY REFERENCES clip_items(id) ON DELETE CASCADE,
+                    keys TEXT NOT NULL
+                ) WITHOUT ROWID;
+
+                INSERT INTO clip_pinyin
+                    SELECT id, clio_pinyin(title, plain_text, ocr_text, source_app_name) FROM clip_items;
+
+                CREATE TRIGGER clip_pinyin_ai AFTER INSERT ON clip_items BEGIN
+                    INSERT INTO clip_pinyin VALUES (
+                        new.id, clio_pinyin(new.title, new.plain_text, new.ocr_text, new.source_app_name)
+                    );
+                END;
+
+                CREATE TRIGGER clip_pinyin_au AFTER UPDATE OF title, plain_text, ocr_text, source_app_name ON clip_items
+                WHEN old.title IS NOT new.title OR old.plain_text IS NOT new.plain_text
+                  OR old.ocr_text IS NOT new.ocr_text OR old.source_app_name IS NOT new.source_app_name
+                BEGIN
+                    UPDATE clip_pinyin SET keys = clio_pinyin(new.title, new.plain_text, new.ocr_text, new.source_app_name)
+                    WHERE item_id = new.id;
+                END;
+                """)
+        }
+
         return migrator
     }
 }
