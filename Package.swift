@@ -83,6 +83,7 @@ let package = Package(
         .testTarget(
             name: "ClioTests",
             dependencies: [
+                .product(name: "GRDB", package: "GRDB.swift"),
                 "ClipCore",
                 "ClipStorage",
                 "ClipCapture",

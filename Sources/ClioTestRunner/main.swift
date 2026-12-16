@@ -296,8 +296,22 @@ let tests: [(name: String, body: () throws -> Void)] = [
         try assertEqual(try db.searchClips(query: "报销凭证", contentType: .image, pinboardID: board.id, limit: 10).count, 1)
         try assertEqual(try db.searchClips(query: "剪贴板", contentType: nil, pinboardID: board.id, limit: 10).count, 0)
 
+        for query in ["jt", "JTB", "jiantieban", " jian tie ban ", "tieban", "CLIO", "otes"] {
+            try assertEqual(try db.searchClips(query: query).map(\.id), [r1.item.id], query)
+        }
+        try assertEqual(try db.searchClips(query: "bxpz", contentType: .image, pinboardID: board.id).map(\.id), [r2.item.id])
+        try assertEqual(try db.searchClips(query: "jtb", pinboardID: board.id).count, 0)
+        try assertEqual(try db.searchClips(query: "fp", contentType: .text).count, 0)
+        try db.updateOCRText(itemID: r2.item.id, ocrText: "JTB 剪贴板")
+        try assertEqual(try db.searchClips(query: "bxpz").count, 0)
+        try assertEqual(try db.searchClips(query: "jtb").map(\.id), [r2.item.id, r1.item.id])
+        try assertEqual(try db.searchClips(query: "jtb", limit: 1).map(\.id), [r2.item.id])
+        try db.deleteItem(id: r2.item.id)
+
         // Edit plain text and verify FTS5 trigger sync
         try db.updatePlainText(itemID: r1.item.id, newText: "全新编辑后的量子计算笔记")
+        try assertEqual(try db.searchClips(query: "jtb").count, 0)
+        try assertEqual(try db.searchClips(query: "lzjs").map(\.id), [r1.item.id])
         try assertEqual(try db.searchClips(query: "量子计算", contentType: nil, pinboardID: nil, limit: 10).count, 1)
         try assertEqual(try db.searchClips(query: "剪贴板", contentType: nil, pinboardID: nil, limit: 10).count, 0)
     }),

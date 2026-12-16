@@ -1,5 +1,6 @@
 import ClipCore
-import ClipStorage
+@testable import ClipStorage
+import GRDB
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -159,6 +160,38 @@ struct ClipStorageTests {
         let shortHits = try db.searchClips(query: "发票", contentType: nil, pinboardID: nil, limit: 10)
         #expect(shortHits.count == 1)
         #expect(shortHits[0].id == r2.item.id)
+    }
+
+    @Test("Upgrade existing history, bound pinyin work, and keep full literal search")
+    func pinyinMigration() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let legacy = try DatabaseQueue(path: dir.appendingPathComponent("clio.sqlite").path)
+        try SchemaMigrations.makeMigrator().migrate(legacy, upTo: "v3_reclassify_images")
+        let body = "Clio 剪贴板" + String(repeating: "x", count: 5000) + "量子计算"
+        try legacy.write { db in
+            try db.execute(sql: """
+                INSERT INTO clip_items(id, content_hash, content_type, title, plain_text, source_app_name, created_at, last_copied_at)
+                VALUES ('old', 'hash', 'text', '测试', ?, '备忘录', 1, 1)
+                """, arguments: [body])
+        }
+        try legacy.close()
+
+        let db = try DatabaseManager(baseDirectory: dir)
+        for query in ["jiantieban", "jian tie ban", "JTB", "jt", "ceshi", "bwl", "剪贴板", "量子计算", "CLIO", "  "] {
+            #expect(try db.searchClips(query: query).map(\.id) == ["old"])
+        }
+        for query in ["lzjs", "liangzijisuan", "csjtb", "j-t-b"] {
+            #expect(try db.searchClips(query: query).isEmpty)
+        }
+        try db.updatePlainText(itemID: "old", newText: "量子计算")
+        #expect(try db.searchClips(query: "lzjs").count == 1)
+        #expect(try db.searchClips(query: "jtb").isEmpty)
+        try db.deleteItem(id: "old")
+        let check = try DatabaseQueue(path: db.databaseURL.path)
+        let count = try check.read { try Int.fetchOne($0, sql: "SELECT count(*) FROM clip_pinyin") }
+        #expect(count == 0)
     }
 
     @Test("Retention GC protects Pinboard items and cleans orphan blobs")

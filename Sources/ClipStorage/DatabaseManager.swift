@@ -22,6 +22,7 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
         var config = Configuration()
         config.foreignKeysEnabled = true
         config.prepareDatabase { db in
+            db.add(function: PinyinSearch.indexFunction)
             try db.execute(sql: "PRAGMA journal_mode = WAL;")
             try db.execute(sql: "PRAGMA synchronous = NORMAL;")
         }
@@ -344,37 +345,27 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
         }
 
         return try dbPool.read { db in
-            var sql: String
+            var sql = "SELECT ci.* FROM clip_items ci"
+            if pinboardID != nil {
+                sql += " JOIN pinboard_items pi ON pi.item_id = ci.id"
+            }
             var arguments: [DatabaseValueConvertible] = []
-
+            sql += " WHERE ("
             if trimmed.count >= 3 {
+                // Isolate MATCH from OR so SQLite can use the FTS5 index.
+                sql += "ci.rowid IN (SELECT rowid FROM clip_items_fts WHERE clip_items_fts MATCH ?)"
                 let escaped = "\"" + trimmed.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-                sql = """
-                SELECT ci.*
-                FROM clip_items ci
-                JOIN clip_items_fts fts ON ci.rowid = fts.rowid
-                """
-                if pinboardID != nil {
-                    sql += " JOIN pinboard_items pi ON pi.item_id = ci.id"
-                }
-                sql += " WHERE clip_items_fts MATCH ?"
                 arguments.append(escaped)
             } else {
                 let pattern = "%\(trimmed)%"
-                sql = "SELECT ci.* FROM clip_items ci"
-                if pinboardID != nil {
-                    sql += " JOIN pinboard_items pi ON pi.item_id = ci.id"
-                }
-                sql += """
-                 WHERE (
-                    ci.title LIKE ? OR
-                    ci.plain_text LIKE ? OR
-                    ci.ocr_text LIKE ? OR
-                    ci.source_app_name LIKE ?
-                )
-                """
+                sql += "ci.title LIKE ? OR ci.plain_text LIKE ? OR ci.ocr_text LIKE ? OR ci.source_app_name LIKE ?"
                 arguments.append(contentsOf: [pattern, pattern, pattern, pattern])
             }
+            if let pinyin = PinyinSearch.query(trimmed) {
+                sql += " OR ci.id IN (SELECT item_id FROM clip_pinyin WHERE instr(keys, ?))"
+                arguments.append(pinyin)
+            }
+            sql += ")"
 
             if let pinboardID {
                 sql += " AND pi.pinboard_id = ?"
