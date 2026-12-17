@@ -140,6 +140,7 @@ public struct HotKeyCombo: Codable, Sendable, Equatable {
 public struct ClioSettings: Codable, Sendable, Equatable {
     public var ignoredBundleIDs: Set<String>
     public var retentionPolicy: RetentionPolicy
+    public var recordImages: Bool
     public var deduplicationPolicy: DeduplicationPolicy
     public var moveToTopOnPaste: Bool
     public var pasteDelayMilliseconds: Int
@@ -161,6 +162,7 @@ public struct ClioSettings: Codable, Sendable, Equatable {
     public init(
         ignoredBundleIDs: Set<String> = ClioSettings.defaultIgnoredBundleIDs,
         retentionPolicy: RetentionPolicy = .default,
+        recordImages: Bool = true,
         deduplicationPolicy: DeduplicationPolicy = .default,
         moveToTopOnPaste: Bool = true,
         pasteDelayMilliseconds: Int = 70,
@@ -169,6 +171,7 @@ public struct ClioSettings: Codable, Sendable, Equatable {
     ) {
         self.ignoredBundleIDs = ignoredBundleIDs
         self.retentionPolicy = retentionPolicy
+        self.recordImages = recordImages
         self.deduplicationPolicy = deduplicationPolicy
         self.moveToTopOnPaste = moveToTopOnPaste
         self.pasteDelayMilliseconds = pasteDelayMilliseconds
@@ -180,6 +183,7 @@ public struct ClioSettings: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.ignoredBundleIDs = try c.decodeIfPresent(Set<String>.self, forKey: .ignoredBundleIDs) ?? Self.defaultIgnoredBundleIDs
         self.retentionPolicy = try c.decodeIfPresent(RetentionPolicy.self, forKey: .retentionPolicy) ?? .default
+        self.recordImages = try c.decodeIfPresent(Bool.self, forKey: .recordImages) ?? true
         self.deduplicationPolicy = try c.decodeIfPresent(DeduplicationPolicy.self, forKey: .deduplicationPolicy) ?? .default
         self.moveToTopOnPaste = try c.decodeIfPresent(Bool.self, forKey: .moveToTopOnPaste) ?? true
         self.pasteDelayMilliseconds = try c.decodeIfPresent(Int.self, forKey: .pasteDelayMilliseconds) ?? 70

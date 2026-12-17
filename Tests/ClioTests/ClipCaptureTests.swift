@@ -1,7 +1,10 @@
-import ClipCapture
+import AppKit
+@testable import ClipCapture
 import ClipCore
+import ClipStorage
 import Foundation
 import Testing
+import os
 
 @Suite("ClipCapture Privacy & Classification Tests")
 struct ClipCaptureTests {
@@ -188,5 +191,268 @@ struct ClipCaptureTests {
         // Regular apps (Safari, Notes, Terminal, etc.) -> always allow Cmd+V
         let safari = PasteTargetContext(bundleIdentifier: "com.apple.Safari")
         #expect(PasteExecutor.shouldSuppressSimulatedPaste(for: safari) == false)
+    }
+}
+
+@Suite("Image recording preferences and capture")
+final class ImageRecordingTests {
+    private final class Probe: NSObject, NSPasteboardItemDataProvider, OCRServiceProtocol, LinkMetadataServiceProtocol {
+        let requests = OSAllocatedUnfairLock(initialState: [String]())
+
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            requests.withLock { $0.append(type.rawValue) }
+            item.setData(Data([1]), forType: type)
+        }
+
+        func enqueueOCR(for item: ClipItem, imageData: Data) {
+            requests.withLock { $0.append("OCR") }
+        }
+
+        func enqueueLinkMetadata(for item: ClipItem, url: URL) {
+            requests.withLock { $0.append(url.absoluteString) }
+        }
+    }
+
+    private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
+    private let suite = "ClioTests-\(UUID().uuidString)"
+    private let defaults: UserDefaults
+    private let store: SettingsStore
+    private let db: DatabaseManager
+    private let pb = NSPasteboard.withUniqueName()
+    private let probe = Probe()
+    private let monitor: PasteboardMonitor
+
+    init() throws {
+        defaults = try #require(UserDefaults(suiteName: suite))
+        store = SettingsStore(defaults: defaults)
+        db = try DatabaseManager(baseDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(suite))
+        monitor = PasteboardMonitor(
+            storage: db, pasteboard: pb, ocrService: probe, linkService: probe,
+            recordImagesProvider: { [store] in store.current.recordImages }
+        )
+    }
+
+    deinit {
+        pb.releaseGlobally()
+        defaults.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: db.baseDirectory)
+    }
+
+    private func capture(_ items: NSPasteboardItem...) throws {
+        pb.clearContents()
+        try #require(pb.writeObjects(items))
+        monitor.pollOnce()
+        monitor.ingestQueue.sync {}
+    }
+
+    private func representations(_ item: ClipItem) throws -> [String] {
+        try db.fetchRepresentations(forItemID: item.id).map(\.uti).sorted()
+    }
+
+    @Test("New and legacy settings default on; reloading preserves both switch positions")
+    func settingsPersistence() throws {
+        #expect(store.current.recordImages)
+        defaults.set(Data(#"{"moveToTopOnPaste":false,"pasteDelayMilliseconds":105}"#.utf8), forKey: "com.clio.settings.v1")
+        let upgraded = SettingsStore(defaults: defaults)
+        #expect(upgraded.current.recordImages)
+        #expect(!upgraded.current.moveToTopOnPaste)
+        upgraded.update { $0.recordImages = false }
+        let reloaded = SettingsStore(defaults: try #require(UserDefaults(suiteName: suite)))
+        #expect(!reloaded.current.recordImages)
+        #expect(reloaded.current.pasteDelayMilliseconds == 105)
+        reloaded.update { $0.recordImages = true }
+        #expect(SettingsStore(defaults: defaults).current.recordImages)
+    }
+
+    @Test("Off skips lazy preferred and legacy bytes, keeps old images and captures short captions")
+    @MainActor func lazyImages() throws {
+        let old = NSPasteboardItem()
+        old.setData(png, forType: .png)
+        try capture(old)
+        let original = try #require(db.fetchHistory().first)
+        #expect(original.contentType == .image)
+        #expect(original.thumbnailPath != nil)
+        #expect(probe.requests.withLock { $0 } == ["OCR"])
+        probe.requests.withLock { $0.removeAll() }
+
+        store.update { $0.recordImages = false }
+        for caption in [nil, " \u{FFFC}\n", "短文字"] {
+            let item = NSPasteboardItem()
+            try #require(item.setDataProvider(probe, forTypes: [.png, .init("public.image")]))
+            if let caption { item.setString(caption, forType: .string) }
+            try capture(item)
+        }
+        let history = try db.fetchHistory()
+        #expect(history.count == 2)
+        #expect(history.last == original)
+        let rep = try #require(db.fetchRepresentations(forItemID: original.id).first { $0.uti == "public.png" })
+        #expect(try db.loadRepresentationData(rep) == png)
+        let caption = try #require(history.first)
+        #expect(caption.contentType == .text)
+        #expect(caption.plainText == "短文字")
+        #expect(try representations(caption) == ["public.utf8-plain-text"])
+        #expect(probe.requests.withLock { $0.isEmpty })
+    }
+
+    @Test("Re-enabling does not backfill the current image; copying the same PNG again records it")
+    @MainActor func reenableWithoutBackfill() throws {
+        func image() -> NSPasteboardItem {
+            let item = NSPasteboardItem()
+            item.setData(png, forType: .png)
+            return item
+        }
+        store.update { $0.recordImages = false }
+        try capture(image())
+        #expect(try db.fetchHistory().isEmpty)
+        store.update { $0.recordImages = true }
+        monitor.pollOnce()
+        monitor.ingestQueue.sync {}
+        #expect(try db.fetchHistory().isEmpty)
+        #expect(probe.requests.withLock { $0.isEmpty })
+
+        try capture(image())
+        let history = try db.fetchHistory()
+        #expect(history.map(\.contentType) == [.image])
+        let result = try #require(history.first)
+        #expect(result.duplicateCount == 0)
+        #expect(result.previewMeta.imagePixelHash != nil)
+        #expect(result.thumbnailPath != nil)
+        #expect(probe.requests.withLock { $0 } == ["OCR"])
+    }
+
+    @Test("No embedded image payloads or link downloads; ordinary rich text and links still work")
+    @MainActor func mixedContent() throws {
+        store.update { $0.recordImages = false }
+        let imageHTML = "<IMG src=\"data:image/png;base64,\(png.base64EncodedString())\">"
+        let empty = NSPasteboardItem()
+        empty.setString(imageHTML, forType: .html)
+        try capture(empty)
+        #expect(try db.fetchHistory().isEmpty)
+
+        let embedded = NSPasteboardItem()
+        embedded.setString("<b>正文</b>\(imageHTML)", forType: .html)
+        try capture(embedded)
+        let body = try #require(db.fetchHistory().first)
+        #expect(body.plainText == "正文")
+        #expect(try representations(body) == ["public.utf8-plain-text"])
+
+        for type in [NSPasteboard.PasteboardType.string, .URL] {
+            let url = "https://unit.invalid/\(type.rawValue).png"
+            let item = NSPasteboardItem()
+            item.setString(url, forType: type)
+            item.setData(png, forType: .png)
+            item.setString(imageHTML, forType: .html)
+            item.setString(#"{\rtf1\ansi {\pict\pngblip 89504e47}}"#, forType: .rtf)
+            try capture(item)
+            let link = try #require(db.fetchHistory().first)
+            #expect(link.contentType == .link)
+            #expect(link.plainText == url)
+            #expect(try representations(link).allSatisfy { ["public.url", "public.utf8-plain-text"].contains($0) })
+        }
+        #expect(probe.requests.withLock { $0.isEmpty })
+
+        let attachment = NSPasteboardItem()
+        attachment.setString("caption", forType: .string)
+        attachment.setString(#"{\rtf1\ansi caption {\NeXTGraphic sample.png}}"#, forType: .rtf)
+        try capture(attachment)
+        let stripped = try #require(db.fetchHistory().first)
+        #expect(stripped.plainText == "caption")
+        #expect(try representations(stripped) == ["public.utf8-plain-text"])
+
+        let rich = NSPasteboardItem()
+        rich.setString("hello", forType: .string)
+        rich.setString("<b>hello</b>", forType: .html)
+        rich.setString(#"{\rtf1\ansi hello}"#, forType: .rtf)
+        try capture(rich)
+        let doc = try #require(db.fetchHistory().first)
+        #expect(doc.contentType == .rtf)
+        #expect(try representations(doc) == ["public.html", "public.rtf", "public.utf8-plain-text"])
+        let normal = NSPasteboardItem()
+        normal.setString("https://unit.invalid/page", forType: .string)
+        try capture(normal)
+        #expect(probe.requests.withLock { $0 } == ["https://unit.invalid/page"])
+    }
+
+    @Test("Image data URIs cannot leak through text or URL, but explicit text and standalone URIs survive")
+    @MainActor func imageDataURIs() throws {
+        store.update { $0.recordImages = false }
+        let uri = "data:image/png;base64,\(png.base64EncodedString())"
+        let large = " \nDaTa:ImAgE/png;base64,\(Data(repeating: 0, count: 825_000).base64EncodedString())\t "
+        func mixed(_ text: String, url: String) -> NSPasteboardItem {
+            let item = NSPasteboardItem()
+            item.setData(png, forType: .png)
+            item.setString("<IMG src=\"\(uri)\">", forType: .html)
+            item.setString(text, forType: .string)
+            item.setString(url, forType: .URL)
+            return item
+        }
+        try capture(mixed(large, url: large))
+        #expect(try db.fetchHistory().isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: db.blobStore.blobsDirectory.path).isEmpty)
+
+        let link = "https://unit.invalid/keep"
+        try capture(mixed(uri, url: link))
+        let savedLink = try #require(db.fetchHistory().first)
+        #expect(savedLink.plainText == link)
+        #expect(try representations(savedLink) == ["public.url", "public.utf8-plain-text"])
+        #expect(probe.requests.withLock { $0.isEmpty })
+
+        let caption = "示例：\(uri)"
+        try capture(mixed(caption, url: uri))
+        let savedText = try #require(db.fetchHistory().first)
+        #expect(savedText.plainText == caption)
+        #expect(try representations(savedText) == ["public.utf8-plain-text"])
+
+        let standalone = NSPasteboardItem()
+        standalone.setString(uri, forType: .string)
+        try capture(standalone)
+        #expect(try db.fetchHistory().first?.plainText == uri)
+    }
+
+    @Test("Files with icons keep all paths; a single PNG uses the policy at poll time")
+    @MainActor func filesAndSnapshot() throws {
+        store.update { $0.recordImages = false }
+        let image = db.baseDirectory.appendingPathComponent("sample.png")
+        let text = db.baseDirectory.appendingPathComponent("notes.txt")
+        try png.write(to: image)
+        try Data("notes".utf8).write(to: text)
+        func file(_ url: URL) -> NSPasteboardItem {
+            let item = NSPasteboardItem()
+            item.setString(url.absoluteString, forType: .fileURL)
+            return item
+        }
+        for paths in [[text], [text, image]] {
+            let first = file(text)
+            first.setData(png, forType: .png)
+            if paths.count == 1 { try capture(first) } else { try capture(first, file(image)) }
+            let result = try #require(db.fetchHistory().first)
+            #expect(result.contentType == .file)
+            #expect(result.previewMeta.filePaths == paths.map(\.path))
+            #expect(try representations(result) == ["public.file-url"])
+        }
+
+        pb.clearContents()
+        try #require(pb.writeObjects([file(image)]))
+        monitor.ingestQueue.suspend()
+        monitor.pollOnce()
+        store.update { $0.recordImages = true }
+        monitor.ingestQueue.resume()
+        monitor.ingestQueue.sync {}
+        let reference = try #require(db.fetchHistory().first)
+        #expect(reference.contentType == .file)
+        #expect(reference.previewMeta.filePaths == [image.path])
+        #expect(reference.previewMeta.fileReferenceOnly == true)
+        #expect(reference.previewMeta.imageFormat == nil)
+        #expect(reference.previewMeta.imagePixelHash == nil)
+        #expect(reference.thumbnailPath == nil)
+        #expect(try representations(reference) == ["public.file-url"])
+        #expect(probe.requests.withLock { $0.isEmpty })
+
+        try capture(file(image))
+        let restored = try #require(db.fetchHistory().first)
+        #expect(restored.contentType == .image)
+        #expect(restored.previewMeta.imagePixelHash != nil)
+        #expect(restored.thumbnailPath != nil)
+        #expect(probe.requests.withLock { $0 } == ["OCR"])
     }
 }

@@ -970,7 +970,11 @@ public final class ClipCardViewItem: NSCollectionViewItem {
             let paths = meta.filePaths ?? []
             fileNameLabel.isHidden = false
 
-            if paths.count == 1,
+            if meta.fileReferenceOnly == true {
+                fileIconView.isHidden = false
+                fileIconView.image = NSImage(systemSymbolName: "doc", accessibilityDescription: nil)
+                fileNameLabel.stringValue = item.title
+            } else if paths.count == 1,
                let singlePath = paths.first,
                Self.isImageFilePath(singlePath),
                FileManager.default.fileExists(atPath: singlePath) {

@@ -29,12 +29,12 @@ public enum ContentClassifier {
         hasImage: Bool = false,
         imageFormat: String? = nil,
         fileURLs: [URL] = [],
+        recordImages: Bool = true,
         sourceAccentHex: String? = nil
     ) -> ClassificationResult {
         var meta = PreviewMetadata(sourceAccentHex: sourceAccentHex)
 
-        // 1. Files: a single local image file is classified as `.image` (while keeping filePaths for paste/reveal);
-        //    multiple files or non-image files remain `.file`.
+        // 1. Only promote a single local image file when recording images is enabled.
         if !fileURLs.isEmpty {
             let paths = fileURLs.map(\.path)
             meta.filePaths = paths
@@ -43,15 +43,19 @@ public enum ContentClassifier {
             if fileURLs.count == 1,
                let singleURL = fileURLs.first,
                ImageTypeSupport.isImageFileURL(singleURL) {
-                let format = imageFormat ?? ImageTypeSupport.formatName(forFileExtension: singleURL.pathExtension)
-                meta.imageFormat = format
-                let fileName = singleURL.lastPathComponent.isEmpty ? "图片 (\(format))" : singleURL.lastPathComponent
-                return ClassificationResult(
-                    contentType: .image,
-                    title: fileName,
-                    plainText: nil,
-                    previewMeta: meta
-                )
+                if recordImages {
+                    let format = imageFormat ?? ImageTypeSupport.formatName(forFileExtension: singleURL.pathExtension)
+                    meta.imageFormat = format
+                    let fileName = singleURL.lastPathComponent.isEmpty ? "图片 (\(format))" : singleURL.lastPathComponent
+                    return ClassificationResult(
+                        contentType: .image,
+                        title: fileName,
+                        plainText: nil,
+                        previewMeta: meta
+                    )
+                }
+                // Prevent the shelf from loading a thumbnail from the original file later.
+                meta.fileReferenceOnly = true
             }
 
             let firstName = fileURLs.first?.lastPathComponent ?? "文件"
@@ -66,6 +70,7 @@ public enum ContentClassifier {
         }
 
         // 2. Image: pure image OR composite image pasteboard (e.g. browser/IM "Copy Image" with URL, filename, or <img> HTML)
+        let hasImage = recordImages && hasImage
         let trimmed = plainText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if hasImage && (trimmed.isEmpty || (!hasRTF && isAccompanyingImageText(trimmed, hasHTML: hasHTML, htmlContent: htmlContent))) {
             let format = imageFormat ?? "PNG"

@@ -16,6 +16,7 @@ final class SettingsViewModel: ObservableObject {
 
     @Published var maxItemCount: Int // 0 = unlimited
     @Published var maxAgeDays: Int   // 0 = forever
+    @Published var recordImages: Bool
     @Published var moveToTopOnPaste: Bool
     @Published var pasteDelayMs: Double
     @Published var hideFromScreenCapture: Bool
@@ -59,6 +60,7 @@ final class SettingsViewModel: ObservableObject {
         let s = settingsStore.current
         self.maxItemCount = s.retentionPolicy.maxItemCount ?? 0
         self.maxAgeDays = s.retentionPolicy.maxAgeDays ?? 0
+        self.recordImages = s.recordImages
         self.moveToTopOnPaste = s.moveToTopOnPaste
         self.pasteDelayMs = Double(s.pasteDelayMilliseconds)
         self.hideFromScreenCapture = s.hideFromScreenCapture
@@ -80,10 +82,12 @@ final class SettingsViewModel: ObservableObject {
     func saveGeneralSettings() {
         let count: Int? = maxItemCount == 0 ? nil : maxItemCount
         let days: Int? = maxAgeDays == 0 ? nil : maxAgeDays
+        let images = recordImages
         let moveTop = moveToTopOnPaste
         let delay = Int(pasteDelayMs.rounded())
         settingsStore.update { s in
             s.retentionPolicy = RetentionPolicy(maxItemCount: count, maxAgeDays: days)
+            s.recordImages = images
             s.moveToTopOnPaste = moveTop
             s.pasteDelayMilliseconds = delay
         }
@@ -757,6 +761,24 @@ struct SettingsView: View {
                 Text("已归档到 Pinboard 看板的条目永久受保护，不会随历史自动清理。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
+
+                Divider().opacity(0.4)
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("记录图片")
+                            .font(.system(size: 13, weight: .medium))
+                        Text("关闭后不再保存新图片，已有图片不受影响。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $viewModel.recordImages)
+                        .labelsHidden()
+                        .accessibilityLabel("记录图片")
+                        .toggleStyle(.switch)
+                        .onChange(of: viewModel.recordImages) { _, _ in viewModel.saveGeneralSettings() }
+                }
             }
 
             SettingsCard(title: "粘贴行为", icon: "doc.on.clipboard.fill", iconColor: Color(red: 0.09, green: 0.64, blue: 0.29)) {

@@ -41,6 +41,7 @@ final class DependencyContainer {
             privacyGuard: privacyGuard,
             ocrService: ocrWorker,
             linkService: linkWorker,
+            recordImagesProvider: { storeRef.current.recordImages },
             deduplicationPolicyProvider: {
                 storeRef.current.deduplicationPolicy
             }

@@ -15,6 +15,7 @@ public struct PreviewMetadata: Codable, Sendable, Equatable {
     public var linkFaviconPath: String?
     public var filePaths: [String]?
     public var fileCount: Int?
+    public var fileReferenceOnly: Bool?
     public var sourceAccentHex: String?
     public var customTitle: String?
     public var imagePixelHash: String?

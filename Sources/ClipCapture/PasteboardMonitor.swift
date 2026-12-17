@@ -23,13 +23,15 @@ public final class PasteboardMonitor: @unchecked Sendable {
     private static let promisedUTI = "com.apple.pasteboard.promised-file-url"
 
     private let storage: any ClipStorageProtocol
+    private let pasteboard: NSPasteboard
     public let privacyGuard: PrivacyGuard
     private let ocrService: (any OCRServiceProtocol)?
     private let linkService: (any LinkMetadataServiceProtocol)?
+    private let recordImagesProvider: @Sendable () -> Bool
     private let deduplicationPolicyProvider: @Sendable () -> DeduplicationPolicy
 
     private let pollQueue = DispatchQueue(label: "com.clio.pasteboard.poll", qos: .utility)
-    private let ingestQueue = DispatchQueue(label: "com.clio.pasteboard.ingest", qos: .utility)
+    let ingestQueue = DispatchQueue(label: "com.clio.pasteboard.ingest", qos: .utility)
 
     private var timer: DispatchSourceTimer?
     private var appNapActivity: NSObjectProtocol?
@@ -44,18 +46,22 @@ public final class PasteboardMonitor: @unchecked Sendable {
 
     public init(
         storage: any ClipStorageProtocol,
+        pasteboard: NSPasteboard = .general,
         privacyGuard: PrivacyGuard = PrivacyGuard(),
         ocrService: (any OCRServiceProtocol)? = nil,
         linkService: (any LinkMetadataServiceProtocol)? = nil,
+        recordImagesProvider: @escaping @Sendable () -> Bool = { true },
         deduplicationPolicyProvider: @escaping @Sendable () -> DeduplicationPolicy = { .default }
     ) {
         self.storage = storage
+        self.pasteboard = pasteboard
         self.privacyGuard = privacyGuard
         self.ocrService = ocrService
         self.linkService = linkService
+        self.recordImagesProvider = recordImagesProvider
         self.deduplicationPolicyProvider = deduplicationPolicyProvider
         self.state = OSAllocatedUnfairLock(
-            initialState: MonitorState(lastChangeCount: NSPasteboard.general.changeCount)
+            initialState: MonitorState(lastChangeCount: pasteboard.changeCount)
         )
     }
 
@@ -67,7 +73,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
             reason: "Clio clipboard changeCount monitoring"
         )
 
-        state.withLock { $0.lastChangeCount = NSPasteboard.general.changeCount }
+        state.withLock { $0.lastChangeCount = pasteboard.changeCount }
 
         let source = DispatchSource.makeTimerSource(queue: pollQueue)
         source.schedule(
@@ -99,8 +105,8 @@ public final class PasteboardMonitor: @unchecked Sendable {
         }
     }
 
-    private func pollOnce() {
-        let pb = NSPasteboard.general
+    func pollOnce() {
+        let pb = pasteboard
         let currentCount = pb.changeCount
 
         let shouldProcess = state.withLock { s -> Bool in
@@ -117,11 +123,12 @@ public final class PasteboardMonitor: @unchecked Sendable {
 
         guard shouldProcess else { return }
 
-        // Snapshot types and source app immediately
+        // Keep one policy for this change, even if the setting changes before ingest runs.
+        let recordImages = recordImagesProvider()
         let rawTypes = pb.types?.map(\.rawValue) ?? []
         guard !rawTypes.isEmpty else { return }
 
-        let frontApp = NSWorkspace.shared.frontmostApplication
+        let frontApp = pb.name == .general ? NSWorkspace.shared.frontmostApplication : nil
         let bundleID = frontApp?.bundleIdentifier
         let appName = frontApp?.localizedName
 
@@ -149,6 +156,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
         var primaryImageData: Data?
         var primaryImageFormat: String?
         var fileURLs: [URL] = []
+        var omittedImage = !recordImages && hasAnyImageUTI
 
         // Extract file URLs via readObjects when present
         if rawTypes.contains("public.file-url"),
@@ -160,8 +168,19 @@ public final class PasteboardMonitor: @unchecked Sendable {
         for allowedType in Self.allowedUTIs {
             let uti = allowedType.rawValue
             guard rawTypes.contains(uti) else { continue }
+            guard recordImages || !ImageTypeSupport.isImageUTI(uti) else { continue }
             guard let data = pb.data(forType: allowedType), !data.isEmpty else { continue }
             guard data.count <= ClioConstants.maxSingleRepresentationBytes else { continue }
+
+            // Rich formats can carry their own image bytes, even without a raster UTI.
+            if !recordImages, allowedType == .html || allowedType == .rtf {
+                let richText = Self.decodeRichText(data)
+                if allowedType == .html { htmlContent = richText }
+                if Self.containsImage(richText, type: allowedType) {
+                    omittedImage = true
+                    continue
+                }
+            }
 
             representations.append(ClipRepresentationInput(uti: uti, data: data))
             capturedUTIs.insert(uti)
@@ -173,7 +192,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
                 hasRTF = true
             case "public.html":
                 hasHTML = true
-                htmlContent = String(data: data, encoding: .utf8)
+                if recordImages { htmlContent = String(data: data, encoding: .utf8) }
             default:
                 if ImageTypeSupport.isImageUTI(uti), primaryImageData == nil {
                     primaryImageData = data
@@ -183,7 +202,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
         }
 
         // Capture any additional raster image UTIs not in the static list (e.g. legacy/app-specific image UTIs)
-        for rawUTI in rawTypes where !capturedUTIs.contains(rawUTI) && ImageTypeSupport.isImageUTI(rawUTI) {
+        for rawUTI in rawTypes where recordImages && !capturedUTIs.contains(rawUTI) && ImageTypeSupport.isImageUTI(rawUTI) {
             let pbType = NSPasteboard.PasteboardType(rawUTI)
             guard let data = pb.data(forType: pbType), !data.isEmpty else { continue }
             guard data.count <= ClioConstants.maxSingleRepresentationBytes else { continue }
@@ -212,16 +231,37 @@ public final class PasteboardMonitor: @unchecked Sendable {
             }
         }
 
+        if omittedImage {
+            // Some apps repeat the entire image as a data URI in both text and URL flavors.
+            // Filter after the string fallback, never for standalone copies of text or code.
+            representations.removeAll { rep in
+                rep.uti == "public.url" && !Self.isUsableText(String(decoding: rep.data, as: UTF8.self))
+            }
+            if !Self.isUsableText(plainText) {
+                plainText = nil
+                representations.removeAll { $0.uti == "public.utf8-plain-text" }
+                if fileURLs.isEmpty {
+                    // Only parse HTML locally if neither text nor a URL survives.
+                    let url = representations.first { $0.uti == "public.url" }
+                        .flatMap { String(data: $0.data, encoding: .utf8) }
+                    guard let text = url ?? Self.htmlBodyText(htmlContent), Self.isUsableText(text) else { return }
+                    plainText = text
+                    representations.append(ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data(text.utf8)))
+                }
+            }
+        }
+
         guard !representations.isEmpty else { return }
 
         let capturedRepresentations = representations
         let capturedPlainText = plainText
         let capturedHasRTF = hasRTF
         let capturedHasHTML = hasHTML
-        let capturedHTMLContent = htmlContent
+        let capturedHTMLContent = recordImages ? htmlContent : nil
         let capturedImageData = primaryImageData
         let capturedImageFormat = primaryImageFormat
         let capturedFileURLs = fileURLs
+        let fetchLinkMetadata = !omittedImage
         let capturedTimestamp = Date().timeIntervalSince1970
 
         ingestQueue.async { [weak self] in
@@ -235,11 +275,46 @@ public final class PasteboardMonitor: @unchecked Sendable {
                 imageData: capturedImageData,
                 imageFormat: capturedImageFormat,
                 fileURLs: capturedFileURLs,
+                recordImages: recordImages,
+                fetchLinkMetadata: fetchLinkMetadata,
                 bundleID: bundleID,
                 appName: appName,
                 timestamp: capturedTimestamp
             )
         }
+    }
+
+    private static func isUsableText(_ text: String?) -> Bool {
+        let ignored = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+            .union(CharacterSet(charactersIn: "\u{FFFC}")) // attachment placeholder
+        guard let value = text?.trimmingCharacters(in: ignored), !value.isEmpty else { return false }
+        let prefix = "data:image/"
+        guard value.prefix(prefix.count).lowercased() == prefix, value.contains(",") else { return true }
+        // Strict parsing rejects surrounding prose instead of percent-encoding it into the URI.
+        return URL(string: value, encodingInvalidCharacters: false) == nil
+    }
+
+    private static func decodeRichText(_ data: Data) -> String {
+        if data.starts(with: [0xFE, 0xFF]) || data.starts(with: [0xFF, 0xFE]) {
+            return String(data: data, encoding: .utf16) ?? ""
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func containsImage(_ text: String, type: NSPasteboard.PasteboardType) -> Bool {
+        // The markers are ASCII; avoid a Unicode case-insensitive search per marker on large copies.
+        let bytes = Data(text.lowercased().utf8)
+        let markers = type == .html
+            ? ["<img", "<picture", "<svg", "data:image/"]
+            : ["\\pict", "\\objdata", "\\nextgraphic"]
+        return markers.contains { bytes.range(of: Data($0.utf8)) != nil }
+    }
+
+    private static func htmlBodyText(_ html: String?) -> String? {
+        guard let html,
+              let doc = try? XMLDocument(xmlString: html, options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
+              let nodes = try? doc.nodes(forXPath: "//body//text()[not(ancestor::script or ancestor::style)]") else { return nil }
+        return nodes.compactMap(\.stringValue).joined().trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func ingest(
@@ -251,6 +326,8 @@ public final class PasteboardMonitor: @unchecked Sendable {
         imageData: Data?,
         imageFormat: String?,
         fileURLs: [URL],
+        recordImages: Bool,
+        fetchLinkMetadata: Bool,
         bundleID: String?,
         appName: String?,
         timestamp: TimeInterval
@@ -261,7 +338,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
         // load its image bytes off the main thread so thumbnails, dimensions, pixel hash & OCR work seamlessly.
         var resolvedImageData = imageData
         var resolvedImageFormat = imageFormat
-        if resolvedImageData == nil,
+        if recordImages, resolvedImageData == nil,
            fileURLs.count == 1,
            let singleURL = fileURLs.first,
            ImageTypeSupport.isImageFileURL(singleURL),
@@ -283,6 +360,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
             hasImage: resolvedImageData != nil,
             imageFormat: resolvedImageFormat,
             fileURLs: fileURLs,
+            recordImages: recordImages,
             sourceAccentHex: accentHex
         )
 
@@ -333,7 +411,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
                 if classification.contentType == .image, let resolvedImageData {
                     ocrService?.enqueueOCR(for: result.item, imageData: resolvedImageData)
                 }
-                if classification.contentType == .link,
+                if fetchLinkMetadata, classification.contentType == .link,
                    let urlString = classification.previewMeta.linkURL,
                    let url = URL(string: urlString) {
                     linkService?.enqueueLinkMetadata(for: result.item, url: url)
