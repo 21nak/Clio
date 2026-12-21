@@ -12,7 +12,9 @@ public final class PasteboardMonitor: @unchecked Sendable {
             NSPasteboard.PasteboardType("public.rtf"),
             NSPasteboard.PasteboardType("public.html")
         ]
-        types.append(contentsOf: ImageTypeSupport.preferredImageUTIs.map { NSPasteboard.PasteboardType($0) })
+        types += [.png, .init("Apple PNG pasteboard type")]
+        types.append(contentsOf: ImageTypeSupport.preferredImageUTIs.dropFirst().map { NSPasteboard.PasteboardType($0) })
+        types += [.init("NeXT TIFF v4.0 pasteboard type"), .init("NSTIFFPboardType")]
         types.append(contentsOf: [
             NSPasteboard.PasteboardType("public.file-url"),
             NSPasteboard.PasteboardType("public.url")
@@ -148,13 +150,12 @@ public final class PasteboardMonitor: @unchecked Sendable {
 
         // Capture representations from pasteboard
         var representations: [ClipRepresentationInput] = []
-        var capturedUTIs = Set<String>()
+        var hasPNG = false
+        var hasTIFF = false
         var plainText: String?
         var hasRTF = false
         var hasHTML = false
         var htmlContent: String?
-        var primaryImageData: Data?
-        var primaryImageFormat: String?
         var fileURLs: [URL] = []
         var omittedImage = !recordImages && hasAnyImageUTI
 
@@ -166,9 +167,13 @@ public final class PasteboardMonitor: @unchecked Sendable {
         }
 
         for allowedType in Self.allowedUTIs {
-            let uti = allowedType.rawValue
+            var uti = allowedType.rawValue
             guard rawTypes.contains(uti) else { continue }
             guard recordImages || !ImageTypeSupport.isImageUTI(uti) else { continue }
+            // Avoid materializing a potentially large, promised TIFF when PNG is usable.
+            let isPNG = allowedType == .png || uti == "Apple PNG pasteboard type"
+            let isTIFF = allowedType == .tiff || uti == "NeXT TIFF v4.0 pasteboard type" || uti == "NSTIFFPboardType"
+            if (isPNG && hasPNG) || (isTIFF && (hasPNG || hasTIFF)) { continue }
             guard let data = pb.data(forType: allowedType), !data.isEmpty else { continue }
             guard data.count <= ClioConstants.maxSingleRepresentationBytes else { continue }
 
@@ -182,8 +187,15 @@ public final class PasteboardMonitor: @unchecked Sendable {
                 }
             }
 
+            if isPNG {
+                guard ClipboardImage.isValidPNG(data) else { continue }
+                hasPNG = true
+                uti = "public.png"
+            } else if isTIFF {
+                hasTIFF = true
+                uti = "public.tiff"
+            }
             representations.append(ClipRepresentationInput(uti: uti, data: data))
-            capturedUTIs.insert(uti)
 
             switch uti {
             case "public.utf8-plain-text":
@@ -193,25 +205,16 @@ public final class PasteboardMonitor: @unchecked Sendable {
             case "public.html":
                 hasHTML = true
                 if recordImages { htmlContent = String(data: data, encoding: .utf8) }
-            default:
-                if ImageTypeSupport.isImageUTI(uti), primaryImageData == nil {
-                    primaryImageData = data
-                    primaryImageFormat = ImageTypeSupport.formatName(forUTI: uti)
-                }
+            default: break
             }
         }
 
-        // Capture any additional raster image UTIs not in the static list (e.g. legacy/app-specific image UTIs)
-        for rawUTI in rawTypes where recordImages && !capturedUTIs.contains(rawUTI) && ImageTypeSupport.isImageUTI(rawUTI) {
+        for rawUTI in rawTypes where recordImages && ImageTypeSupport.isImageUTI(rawUTI) {
             let pbType = NSPasteboard.PasteboardType(rawUTI)
-            guard let data = pb.data(forType: pbType), !data.isEmpty else { continue }
-            guard data.count <= ClioConstants.maxSingleRepresentationBytes else { continue }
+            guard !Self.allowedUTIs.contains(pbType),
+                  let data = pb.data(forType: pbType), !data.isEmpty,
+                  data.count <= ClioConstants.maxSingleRepresentationBytes else { continue }
             representations.append(ClipRepresentationInput(uti: rawUTI, data: data))
-            capturedUTIs.insert(rawUTI)
-            if primaryImageData == nil {
-                primaryImageData = data
-                primaryImageFormat = ImageTypeSupport.formatName(forUTI: rawUTI)
-            }
         }
 
         // Fallback plainText from string(forType: .string) if UTF-8 wasn't directly populated
@@ -258,8 +261,6 @@ public final class PasteboardMonitor: @unchecked Sendable {
         let capturedHasRTF = hasRTF
         let capturedHasHTML = hasHTML
         let capturedHTMLContent = recordImages ? htmlContent : nil
-        let capturedImageData = primaryImageData
-        let capturedImageFormat = primaryImageFormat
         let capturedFileURLs = fileURLs
         let fetchLinkMetadata = !omittedImage
         let capturedTimestamp = Date().timeIntervalSince1970
@@ -272,8 +273,6 @@ public final class PasteboardMonitor: @unchecked Sendable {
                 hasRTF: capturedHasRTF,
                 hasHTML: capturedHasHTML,
                 htmlContent: capturedHTMLContent,
-                imageData: capturedImageData,
-                imageFormat: capturedImageFormat,
                 fileURLs: capturedFileURLs,
                 recordImages: recordImages,
                 fetchLinkMetadata: fetchLinkMetadata,
@@ -323,8 +322,6 @@ public final class PasteboardMonitor: @unchecked Sendable {
         hasRTF: Bool,
         hasHTML: Bool,
         htmlContent: String?,
-        imageData: Data?,
-        imageFormat: String?,
         fileURLs: [URL],
         recordImages: Bool,
         fetchLinkMetadata: Bool,
@@ -336,8 +333,14 @@ public final class PasteboardMonitor: @unchecked Sendable {
 
         // If a single local image file was copied without raw raster bytes on the pasteboard,
         // load its image bytes off the main thread so thumbnails, dimensions, pixel hash & OCR work seamlessly.
-        var resolvedImageData = imageData
-        var resolvedImageFormat = imageFormat
+        var representations = representations
+        if let index = representations.firstIndex(where: { $0.uti == "public.tiff" }),
+           let png = ClipboardImage.compactPNG(from: representations[index].data) {
+            representations[index] = ClipRepresentationInput(uti: "public.png", data: png)
+        }
+        let primary = representations.first { ImageTypeSupport.isImageUTI($0.uti) }
+        var resolvedImageData = primary?.data
+        var resolvedImageFormat = primary.map { ImageTypeSupport.formatName(forUTI: $0.uti) }
         if recordImages, resolvedImageData == nil,
            fileURLs.count == 1,
            let singleURL = fileURLs.first,

@@ -253,6 +253,7 @@ public final class PasteExecutor: @unchecked Sendable {
                 }
                 pbItem.setData(Data([1]), forType: internalType)
                 if wroteAny {
+                    ClipboardImage.offerTIFF(on: pbItem)
                     pb.writeObjects([pbItem])
                 } else if let text = item.plainText {
                     pb.setString(text, forType: .string)
