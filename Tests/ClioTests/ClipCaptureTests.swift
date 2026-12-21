@@ -249,6 +249,53 @@ final class ImageRecordingTests {
         try db.fetchRepresentations(forItemID: item.id).map(\.uti).sorted()
     }
 
+    @Test("PNG wins without requesting promised TIFF; TIFF is available again on paste")
+    @MainActor func compactImageCapture() throws {
+        let item = NSPasteboardItem()
+        item.setData(png, forType: .png)
+        try #require(item.setDataProvider(probe, forTypes: [.tiff, .init("NeXT TIFF v4.0 pasteboard type")]))
+        try capture(item)
+        let clip = try #require(db.fetchHistory().first)
+        #expect(try representations(clip) == ["public.png"])
+        #expect(probe.requests.withLock { $0 } == ["OCR"])
+
+        let restored = NSPasteboardItem()
+        restored.setData(png, forType: .png)
+        ClipboardImage.offerTIFF(on: restored)
+        pb.clearContents()
+        try #require(pb.writeObjects([restored]))
+        let tiff = try #require(pb.data(forType: .tiff))
+        #expect(ImagePixelHasher.pixelHash(from: tiff) == ImagePixelHasher.pixelHash(from: png))
+    }
+
+    @Test("TIFF-only and broken PNG capture preserve transparent P3 pixels")
+    @MainActor func compactTIFF() throws {
+        let space = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+        let ctx = try #require(CGContext(data: nil, width: 96, height: 96, bitsPerComponent: 8,
+                                        bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.setFillColor(red: 1, green: 0.4, blue: 0, alpha: 0.5)
+        ctx.fill(CGRect(x: 0, y: 0, width: 48, height: 96))
+        let image = try #require(ctx.makeImage())
+        let tiff = try #require(NSBitmapImageRep(cgImage: image).tiffRepresentation)
+        for brokenPNG in [false, true] {
+            let item = NSPasteboardItem()
+            if brokenPNG { item.setData(Data([0]), forType: .png) }
+            item.setData(tiff, forType: .tiff)
+            try capture(item)
+            let clip = try #require(db.fetchHistory().first)
+            #expect(clip.previewMeta.imageFormat == "PNG")
+            #expect(try representations(clip) == ["public.png"])
+            let rep = try #require(db.fetchRepresentations(forItemID: clip.id).first)
+            let bytes = try #require(try db.loadRepresentationData(rep))
+            #expect(bytes.count < tiff.count)
+            #expect(ImagePixelHasher.pixelHash(from: bytes) == ImagePixelHasher.pixelHash(from: tiff))
+            let decoded = try #require(NSBitmapImageRep(data: bytes)?.cgImage)
+            #expect(decoded.colorSpace?.name == CGColorSpace.displayP3)
+            #expect(decoded.width == 96 && decoded.height == 96)
+        }
+        #expect(ClipboardImage.compactPNG(from: png) == nil)
+    }
+
     @Test("New and legacy settings default on; reloading preserves both switch positions")
     func settingsPersistence() throws {
         #expect(store.current.recordImages)
