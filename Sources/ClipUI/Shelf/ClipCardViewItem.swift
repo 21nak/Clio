@@ -118,8 +118,6 @@ public final class ClipCardViewItem: NSCollectionViewItem {
     private var stackedMetadata: String?
     private var metadataWidth: CGFloat = 0
     private let metadataInset: CGFloat = 9
-    private let ocrBadge = NSView()
-    private let ocrBadgeLabel = NSTextField(labelWithString: "OCR")
 
     // Color
     private let colorSwatchView = NSView()
@@ -163,7 +161,6 @@ public final class ClipCardViewItem: NSCollectionViewItem {
         public let bodyFrame: NSRect
         public let imageSizeText: String
         package let imageSizeFrame: NSRect?
-        package let ocrFrame: NSRect?
         package let shortcutFrame: NSRect?
         package let previewFrame: NSRect
         public let imageCheckerboardFrame: NSRect
@@ -183,7 +180,6 @@ public final class ClipCardViewItem: NSCollectionViewItem {
             bodyFrame: bodyContainer.frame,
             imageSizeText: imageSizeLabel.stringValue,
             imageSizeFrame: imageSizePill.isHidden ? nil : imageSizePill.frame,
-            ocrFrame: ocrBadge.isHidden ? nil : ocrBadge.frame,
             shortcutFrame: shortcutPillView.alphaValue == 0 ? nil : imageCheckerboard.convert(shortcutPillView.bounds, from: shortcutPillView),
             previewFrame: imagePreviewView.frame,
             imageCheckerboardFrame: imageCheckerboard.frame,
@@ -338,18 +334,6 @@ public final class ClipCardViewItem: NSCollectionViewItem {
         imageSizeLabel.lineBreakMode = .byTruncatingMiddle
         imageSizeLabel.translatesAutoresizingMaskIntoConstraints = false
         imageSizePill.contentContainer.addSubview(imageSizeLabel)
-
-        ocrBadgeLabel.font = .systemFont(ofSize: 9.5, weight: .bold)
-        ocrBadgeLabel.textColor = .white
-        ocrBadgeLabel.alignment = .center
-        ocrBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        ocrBadge.wantsLayer = true
-        ocrBadge.layer?.cornerRadius = 5
-        ocrBadge.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.58).cgColor
-        ocrBadge.isHidden = true
-        ocrBadge.translatesAutoresizingMaskIntoConstraints = false
-        ocrBadge.addSubview(ocrBadgeLabel)
-        imageCheckerboard.addSubview(ocrBadge)
 
         // 3. Color swatch
         colorSwatchView.wantsLayer = true
@@ -532,13 +516,6 @@ public final class ClipCardViewItem: NSCollectionViewItem {
             imageSizeLabel.leadingAnchor.constraint(equalTo: imageSizePill.contentContainer.leadingAnchor, constant: metadataInset),
             imageSizeLabel.trailingAnchor.constraint(equalTo: imageSizePill.contentContainer.trailingAnchor, constant: -metadataInset),
             imageSizeLabel.centerYAnchor.constraint(equalTo: imageSizePill.contentContainer.centerYAnchor),
-
-            ocrBadge.leadingAnchor.constraint(equalTo: imageCheckerboard.leadingAnchor, constant: 8),
-            ocrBadge.topAnchor.constraint(equalTo: imageCheckerboard.topAnchor, constant: 8),
-            ocrBadge.widthAnchor.constraint(equalToConstant: 36),
-            ocrBadge.heightAnchor.constraint(equalToConstant: 18),
-            ocrBadgeLabel.centerXAnchor.constraint(equalTo: ocrBadge.centerXAnchor),
-            ocrBadgeLabel.centerYAnchor.constraint(equalTo: ocrBadge.centerYAnchor),
 
             // Color
             colorSwatchView.topAnchor.constraint(equalTo: bodyContainer.topAnchor),
@@ -900,7 +877,6 @@ public final class ClipCardViewItem: NSCollectionViewItem {
         imagePreviewView.isHidden = true
         imagePreviewView.image = nil
         imageSizePill.isHidden = true
-        ocrBadge.isHidden = true
         colorSwatchView.isHidden = true
         fileIconView.isHidden = true
         fileImagePreviewView.isHidden = true
@@ -925,7 +901,6 @@ public final class ClipCardViewItem: NSCollectionViewItem {
         case .image:
             imageCheckerboard.isHidden = false
             imagePreviewView.isHidden = false
-            ocrBadge.isHidden = (item.ocrText ?? "").isEmpty
             let knownW = meta.imageWidth ?? 0
             let knownH = meta.imageHeight ?? 0
             let sizeStr = meta.imageByteSize.map {
