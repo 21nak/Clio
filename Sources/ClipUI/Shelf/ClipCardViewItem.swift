@@ -36,6 +36,13 @@ private final class CardRootView: NSView {
 }
 
 private final class CheckerboardView: NSView {
+    var layoutBadges: (() -> Void)?
+
+    override func layout() {
+        super.layout()
+        layoutBadges?()
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let lightTile = isDark
@@ -107,6 +114,11 @@ public final class ClipCardViewItem: NSCollectionViewItem {
     private let imagePreviewView = NSImageView()
     private let imageSizePill = GlassSurfaceView(variant: .regularPill, cornerRadius: 8)
     private let imageSizeLabel = NSTextField(labelWithString: "")
+    private var imageMetadata = ""
+    private var stackedMetadata: String?
+    private var metadataWidth: CGFloat = 0
+    private let metadataInset: CGFloat = 9
+    private let ocrBadge = NSView()
     private let ocrBadgeLabel = NSTextField(labelWithString: "OCR")
 
     // Color
@@ -150,6 +162,10 @@ public final class ClipCardViewItem: NSCollectionViewItem {
         public let headerFrame: NSRect
         public let bodyFrame: NSRect
         public let imageSizeText: String
+        package let imageSizeFrame: NSRect?
+        package let ocrFrame: NSRect?
+        package let shortcutFrame: NSRect?
+        package let previewFrame: NSRect
         public let imageCheckerboardFrame: NSRect
         public let headerHidden: Bool
         public let timeHidden: Bool
@@ -166,6 +182,10 @@ public final class ClipCardViewItem: NSCollectionViewItem {
             headerFrame: headerView.frame,
             bodyFrame: bodyContainer.frame,
             imageSizeText: imageSizeLabel.stringValue,
+            imageSizeFrame: imageSizePill.isHidden ? nil : imageSizePill.frame,
+            ocrFrame: ocrBadge.isHidden ? nil : ocrBadge.frame,
+            shortcutFrame: shortcutPillView.alphaValue == 0 ? nil : imageCheckerboard.convert(shortcutPillView.bounds, from: shortcutPillView),
+            previewFrame: imagePreviewView.frame,
             imageCheckerboardFrame: imageCheckerboard.frame,
             headerHidden: headerView.isHidden,
             timeHidden: timeLabel.isHidden,
@@ -306,11 +326,15 @@ public final class ClipCardViewItem: NSCollectionViewItem {
         imagePreviewView.translatesAutoresizingMaskIntoConstraints = false
         imageCheckerboard.addSubview(imagePreviewView)
 
+        imageSizePill.translatesAutoresizingMaskIntoConstraints = true
         imageCheckerboard.addSubview(imageSizePill)
+        imageCheckerboard.layoutBadges = { [weak self] in self?.layoutImageMetadata() }
 
         imageSizeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         imageSizeLabel.textColor = .labelColor
         imageSizeLabel.alignment = .center
+        imageSizeLabel.maximumNumberOfLines = 2
+        imageSizeLabel.cell?.usesSingleLineMode = false
         imageSizeLabel.lineBreakMode = .byTruncatingMiddle
         imageSizeLabel.translatesAutoresizingMaskIntoConstraints = false
         imageSizePill.contentContainer.addSubview(imageSizeLabel)
@@ -318,12 +342,14 @@ public final class ClipCardViewItem: NSCollectionViewItem {
         ocrBadgeLabel.font = .systemFont(ofSize: 9.5, weight: .bold)
         ocrBadgeLabel.textColor = .white
         ocrBadgeLabel.alignment = .center
-        ocrBadgeLabel.wantsLayer = true
-        ocrBadgeLabel.layer?.cornerRadius = 5
-        ocrBadgeLabel.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.58).cgColor
-        ocrBadgeLabel.isHidden = true
         ocrBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        imageCheckerboard.addSubview(ocrBadgeLabel)
+        ocrBadge.wantsLayer = true
+        ocrBadge.layer?.cornerRadius = 5
+        ocrBadge.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.58).cgColor
+        ocrBadge.isHidden = true
+        ocrBadge.translatesAutoresizingMaskIntoConstraints = false
+        ocrBadge.addSubview(ocrBadgeLabel)
+        imageCheckerboard.addSubview(ocrBadge)
 
         // 3. Color swatch
         colorSwatchView.wantsLayer = true
@@ -503,20 +529,16 @@ public final class ClipCardViewItem: NSCollectionViewItem {
             imagePreviewView.leadingAnchor.constraint(equalTo: imageCheckerboard.leadingAnchor, constant: 2),
             imagePreviewView.trailingAnchor.constraint(equalTo: imageCheckerboard.trailingAnchor, constant: -2),
 
-            imageSizePill.centerXAnchor.constraint(equalTo: imageCheckerboard.centerXAnchor),
-            imageSizePill.leadingAnchor.constraint(greaterThanOrEqualTo: imageCheckerboard.leadingAnchor, constant: 8),
-            imageSizePill.trailingAnchor.constraint(lessThanOrEqualTo: imageCheckerboard.trailingAnchor, constant: -8),
-            imageSizePill.bottomAnchor.constraint(equalTo: imageCheckerboard.bottomAnchor, constant: -8),
-            imageSizePill.heightAnchor.constraint(equalToConstant: 22),
-
-            imageSizeLabel.leadingAnchor.constraint(equalTo: imageSizePill.contentContainer.leadingAnchor, constant: 9),
-            imageSizeLabel.trailingAnchor.constraint(equalTo: imageSizePill.contentContainer.trailingAnchor, constant: -9),
+            imageSizeLabel.leadingAnchor.constraint(equalTo: imageSizePill.contentContainer.leadingAnchor, constant: metadataInset),
+            imageSizeLabel.trailingAnchor.constraint(equalTo: imageSizePill.contentContainer.trailingAnchor, constant: -metadataInset),
             imageSizeLabel.centerYAnchor.constraint(equalTo: imageSizePill.contentContainer.centerYAnchor),
 
-            ocrBadgeLabel.trailingAnchor.constraint(equalTo: imageCheckerboard.trailingAnchor, constant: -8),
-            ocrBadgeLabel.bottomAnchor.constraint(equalTo: imageCheckerboard.bottomAnchor, constant: -9),
-            ocrBadgeLabel.widthAnchor.constraint(equalToConstant: 32),
-            ocrBadgeLabel.heightAnchor.constraint(equalToConstant: 17),
+            ocrBadge.leadingAnchor.constraint(equalTo: imageCheckerboard.leadingAnchor, constant: 8),
+            ocrBadge.topAnchor.constraint(equalTo: imageCheckerboard.topAnchor, constant: 8),
+            ocrBadge.widthAnchor.constraint(equalToConstant: 36),
+            ocrBadge.heightAnchor.constraint(equalToConstant: 18),
+            ocrBadgeLabel.centerXAnchor.constraint(equalTo: ocrBadge.centerXAnchor),
+            ocrBadgeLabel.centerYAnchor.constraint(equalTo: ocrBadge.centerYAnchor),
 
             // Color
             colorSwatchView.topAnchor.constraint(equalTo: bodyContainer.topAnchor),
@@ -680,12 +702,33 @@ public final class ClipCardViewItem: NSCollectionViewItem {
         }
     }
 
+    private func layoutImageMetadata() {
+        guard !imageSizePill.isHidden else { return }
+        // Center in the space left of the keycap, not across the whole preview.
+        let bounds = imageCheckerboard.bounds
+        let right = showsShortcutHint && currentIndex < 9
+            ? imageCheckerboard.convert(shortcutPillView.bounds, from: shortcutPillView).minX - 8
+            : bounds.maxX - 8
+        let available = max(0, right - 8)
+        let text = metadataWidth > available ? stackedMetadata ?? imageMetadata : imageMetadata
+        if imageSizeLabel.stringValue != text { imageSizeLabel.stringValue = text }
+        let pillWidth = min(available, ceil(imageSizeLabel.intrinsicContentSize.width + metadataInset * 2))
+        imageSizePill.frame = NSRect(x: 8 + floor((available - pillWidth) / 2), y: 7,
+                                     width: pillWidth, height: text.contains("\n") ? 36 : 22)
+    }
+
     public func setShortcutHintVisible(_ visible: Bool) {
         showsShortcutHint = visible
+        if visible { layoutImageMetadata() }
         let targetAlpha: CGFloat = (visible && currentIndex < 9) ? 1.0 : 0.0
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.12
             shortcutPillView.animator().alphaValue = targetAlpha
+        } completionHandler: { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.showsShortcutHint else { return }
+                self.layoutImageMetadata()
+            }
         }
     }
 
@@ -857,7 +900,7 @@ public final class ClipCardViewItem: NSCollectionViewItem {
         imagePreviewView.isHidden = true
         imagePreviewView.image = nil
         imageSizePill.isHidden = true
-        ocrBadgeLabel.isHidden = true
+        ocrBadge.isHidden = true
         colorSwatchView.isHidden = true
         fileIconView.isHidden = true
         fileImagePreviewView.isHidden = true
@@ -882,21 +925,26 @@ public final class ClipCardViewItem: NSCollectionViewItem {
         case .image:
             imageCheckerboard.isHidden = false
             imagePreviewView.isHidden = false
-            ocrBadgeLabel.isHidden = (item.ocrText ?? "").isEmpty
+            ocrBadge.isHidden = (item.ocrText ?? "").isEmpty
             let knownW = meta.imageWidth ?? 0
             let knownH = meta.imageHeight ?? 0
             let sizeStr = meta.imageByteSize.map {
                 ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
             } ?? ""
             imageSizePill.isHidden = false
+            stackedMetadata = nil
             if knownW > 0, knownH > 0 {
-                imageSizeLabel.stringValue = sizeStr.isEmpty ? "\(knownW) × \(knownH)" : "\(knownW) × \(knownH) · \(sizeStr)"
+                let dimensions = "\(knownW) × \(knownH)"
+                imageMetadata = sizeStr.isEmpty ? dimensions : "\(dimensions) · \(sizeStr)"
+                if !sizeStr.isEmpty { stackedMetadata = "\(dimensions)\n\(sizeStr)" }
             } else if sizeStr.isEmpty, !item.title.isEmpty, item.title != "图片" {
-                imageSizeLabel.stringValue = item.title
+                imageMetadata = item.title
             } else {
-                imageSizeLabel.stringValue = sizeStr.isEmpty ? "图片" : sizeStr
+                imageMetadata = sizeStr.isEmpty ? "图片" : sizeStr
             }
 
+            imageSizeLabel.stringValue = imageMetadata
+            metadataWidth = ceil(imageSizeLabel.intrinsicContentSize.width + metadataInset * 2)
             let expectedID = item.id
             let thumbPath = item.thumbnailPath
             let fallbackFilePath = meta.filePaths?.first
@@ -1030,6 +1078,7 @@ public final class ClipCardViewItem: NSCollectionViewItem {
             shortcutPillView.alphaValue = 0.0
         }
 
+        imageCheckerboard.needsLayout = true
         updateSelectionAppearance(animated: false)
     }
 

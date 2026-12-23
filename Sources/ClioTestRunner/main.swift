@@ -1050,6 +1050,63 @@ let tests: [(name: String, body: () throws -> Void)] = [
         }
     }),
 
+    ("Image badges: OCR, dimensions and shortcut stay separate through resizing and reuse", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try MainActor.assumeIsolated {
+            let card = ClipCardViewItem()
+            let host = NSView(frame: NSRect(x: 0, y: 0, width: 232, height: 230))
+            host.addSubview(card.view)
+            let meta = PreviewMetadata(imageWidth: 2293, imageHeight: 1215, imageByteSize: 315_000)
+            var item = ClipItem(contentHash: "badges", contentType: .image, title: "图片",
+                                ocrText: "BLUE RIDGE", previewMetaJSON: meta.toJSONString(), byteSize: 315_000)
+            card.configure(with: item, index: 0, storage: db)
+            let initial = card.layoutSnapshot()
+            try assertTrue(initial.shortcutFrame == nil)
+            try assertEqual(initial.imageSizeText, "2293 × 1215 · " + ByteCountFormatter.string(fromByteCount: 315_000, countStyle: .file))
+            try assertTrue(abs((initial.imageSizeFrame?.midX ?? 0) - initial.imageCheckerboardFrame.width / 2) <= 0.5)
+
+            @MainActor func checkBadges() throws {
+                let snap = card.layoutSnapshot()
+                guard let ocr = snap.ocrFrame, let info = snap.imageSizeFrame, let key = snap.shortcutFrame else {
+                    throw AssertionError(message: "All three image overlays must remain visible")
+                }
+                try assertEqual(ocr.minX, 8)
+                try assertEqual(snap.imageCheckerboardFrame.height - ocr.maxY, 8)
+                try assertTrue(ocr.minY > info.maxY && ocr.minY > key.maxY)
+                try assertTrue(info.minX >= 8 && key.minX - info.maxX >= 8)
+                try assertEqual(key.minY, info.minY)
+                try assertEqual(snap.previewFrame, snap.imageCheckerboardFrame.insetBy(dx: 2, dy: 2))
+            }
+            card.isSelected = true
+            card.setShortcutHintVisible(true)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            try checkBadges()
+            try assertEqual(card.layoutSnapshot().imageSizeText, initial.imageSizeText)
+            card.isSelected = false
+            card.view.setFrameSize(NSSize(width: 182, height: 230))
+            try checkBadges()
+            try assertTrue(card.layoutSnapshot().imageSizeText.contains("\n"))
+            item.previewMetaJSON = PreviewMetadata(imageWidth: 16384, imageHeight: 12288, imageByteSize: 128_500_000).toJSONString()
+            card.configure(with: item, index: 0, storage: db, showShortcutHint: true)
+            try checkBadges()
+            try assertEqual(card.layoutSnapshot().imageSizeText, "16384 × 12288\n" + ByteCountFormatter.string(fromByteCount: 128_500_000, countStyle: .file))
+            card.view.setFrameSize(host.bounds.size)
+            card.setShortcutHintVisible(false)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            try assertTrue(!card.layoutSnapshot().imageSizeText.contains("\n"))
+            card.prepareForReuse()
+            item.ocrText = nil
+            card.configure(with: item, index: 9, storage: db, showShortcutHint: true)
+            let reused = card.layoutSnapshot()
+            try assertTrue(reused.ocrFrame == nil && reused.shortcutFrame == nil)
+            try assertTrue(abs((reused.imageSizeFrame?.midX ?? 0) - reused.imageCheckerboardFrame.width / 2) <= 0.5)
+            item.contentType = .text
+            card.configure(with: item, index: 0, storage: db)
+            try assertTrue(card.layoutSnapshot().imageSizeFrame == nil)
+        }
+    }),
+
     ("Issue 3B: ClipCardViewItem preserves header, time & source app on image cards", {
         let (db, dir) = try makeTempDB()
         defer { try? FileManager.default.removeItem(at: dir) }
