@@ -149,6 +149,7 @@ public final class ClipCardViewItem: NSCollectionViewItem {
         public let cardFrame: NSRect
         public let headerFrame: NSRect
         public let bodyFrame: NSRect
+        public let imageSizeText: String
         public let imageCheckerboardFrame: NSRect
         public let headerHidden: Bool
         public let timeHidden: Bool
@@ -164,6 +165,7 @@ public final class ClipCardViewItem: NSCollectionViewItem {
             cardFrame: cardContainer.frame,
             headerFrame: headerView.frame,
             bodyFrame: bodyContainer.frame,
+            imageSizeText: imageSizeLabel.stringValue,
             imageCheckerboardFrame: imageCheckerboard.frame,
             headerHidden: headerView.isHidden,
             timeHidden: timeLabel.isHidden,
@@ -883,13 +885,13 @@ public final class ClipCardViewItem: NSCollectionViewItem {
             ocrBadgeLabel.isHidden = (item.ocrText ?? "").isEmpty
             let knownW = meta.imageWidth ?? 0
             let knownH = meta.imageHeight ?? 0
-            let sizeStr = item.byteSize > 0
-                ? ByteCountFormatter.string(fromByteCount: item.byteSize, countStyle: .file)
-                : ""
+            let sizeStr = meta.imageByteSize.map {
+                ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+            } ?? ""
             imageSizePill.isHidden = false
             if knownW > 0, knownH > 0 {
                 imageSizeLabel.stringValue = sizeStr.isEmpty ? "\(knownW) × \(knownH)" : "\(knownW) × \(knownH) · \(sizeStr)"
-            } else if !item.title.isEmpty, item.title != "图片" {
+            } else if sizeStr.isEmpty, !item.title.isEmpty, item.title != "图片" {
                 imageSizeLabel.stringValue = item.title
             } else {
                 imageSizeLabel.stringValue = sizeStr.isEmpty ? "图片" : sizeStr
@@ -900,7 +902,6 @@ public final class ClipCardViewItem: NSCollectionViewItem {
             let fallbackFilePath = meta.filePaths?.first
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 var loadedImage: NSImage?
-                var filePixels: (Int, Int)?
                 // 1. Try fast pre-generated 480px thumbnail first
                 if let thumbPath {
                     let url = storage.thumbnailURL(for: thumbPath)
@@ -930,29 +931,10 @@ public final class ClipCardViewItem: NSCollectionViewItem {
                    FileManager.default.fileExists(atPath: fallbackFilePath) {
                     let url = URL(fileURLWithPath: fallbackFilePath)
                     loadedImage = Self.downsampledImage(fromFileURL: url, maxPixelSize: 480) ?? NSImage(contentsOf: url)
-                    if knownW <= 0 || knownH <= 0,
-                       let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-                       let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-                       let pw = props[kCGImagePropertyPixelWidth] as? Int,
-                       let ph = props[kCGImagePropertyPixelHeight] as? Int,
-                       pw > 0, ph > 0 {
-                        filePixels = (pw, ph)
-                    }
                 }
-                let decodedPixels: (Int, Int)? = filePixels ?? {
-                    guard knownW <= 0 || knownH <= 0,
-                          let cg = loadedImage?.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                          cg.width > 0, cg.height > 0 else {
-                        return nil
-                    }
-                    return (cg.width, cg.height)
-                }()
                 DispatchQueue.main.async {
                     guard let self, self.currentItemID == expectedID else { return }
                     self.imagePreviewView.image = loadedImage
-                    if let (pw, ph) = decodedPixels {
-                        self.imageSizeLabel.stringValue = sizeStr.isEmpty ? "\(pw) × \(ph)" : "\(pw) × \(ph) · \(sizeStr)"
-                    }
                 }
             }
 

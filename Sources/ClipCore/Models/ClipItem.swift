@@ -5,6 +5,7 @@ public struct PreviewMetadata: Codable, Sendable, Equatable {
     public var lineCount: Int?
     public var imageWidth: Int?
     public var imageHeight: Int?
+    public var imageByteSize: Int64?
     public var imageFormat: String?
     public var colorHex: String?
     public var colorRGB: String?
@@ -25,6 +26,7 @@ public struct PreviewMetadata: Codable, Sendable, Equatable {
         lineCount: Int? = nil,
         imageWidth: Int? = nil,
         imageHeight: Int? = nil,
+        imageByteSize: Int64? = nil,
         imageFormat: String? = nil,
         colorHex: String? = nil,
         colorRGB: String? = nil,
@@ -43,6 +45,7 @@ public struct PreviewMetadata: Codable, Sendable, Equatable {
         self.lineCount = lineCount
         self.imageWidth = imageWidth
         self.imageHeight = imageHeight
+        self.imageByteSize = imageByteSize
         self.imageFormat = imageFormat
         self.colorHex = colorHex
         self.colorRGB = colorRGB

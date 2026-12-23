@@ -67,8 +67,10 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
            let thumbResult = ThumbnailGenerator.generateThumbnail(from: imgData) {
             let filename = "\(candidateID).jpg"
             generatedThumbnailPath = try blobStore.writeThumbnail(thumbResult.jpegData, filename: filename)
-            if meta.imageWidth == nil { meta.imageWidth = thumbResult.originalWidth }
-            if meta.imageHeight == nil { meta.imageHeight = thumbResult.originalHeight }
+            if meta.filePaths?.first == nil, thumbResult.originalWidth > 0, thumbResult.originalHeight > 0 {
+                if meta.imageWidth == nil { meta.imageWidth = thumbResult.originalWidth }
+                if meta.imageHeight == nil { meta.imageHeight = thumbResult.originalHeight }
+            }
         }
 
         let effectiveDedupKey: String

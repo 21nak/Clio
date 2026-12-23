@@ -86,6 +86,30 @@ func makeTextPNG(text: String) -> Data {
     return rep.representation(using: .png, properties: [:])!
 }
 
+func captureImage(_ db: DatabaseManager, write: (NSPasteboard) -> Void) throws -> ClipItem {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let monitor = PasteboardMonitor(storage: db, pasteboard: board)
+    let captured = DispatchSemaphore(value: 0)
+    monitor.onClipCaptured = { _ in captured.signal() }
+    monitor.start()
+    defer { monitor.stop() }
+    board.clearContents()
+    write(board)
+    let deadline = Date().addingTimeInterval(5)
+    while captured.wait(timeout: .now()) != .success {
+        try assertTrue(Date() < deadline, "Capture timed out")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+    guard let item = try db.fetchHistory().first else { throw AssertionError(message: "Missing image") }
+    try assertEqual(item.contentType, .image)
+    let reps = try db.fetchRepresentations(forItemID: item.id)
+    try assertEqual(item.byteSize, reps.reduce(Int64(0)) { $0 + $1.byteSize })
+    try assertEqual(try db.storageStats().itemCount, 1)
+    print("    image=\(item.previewMeta.imageByteSize ?? -1) stored=\(item.byteSize) pixels=\(item.previewMeta.imageWidth ?? 0)×\(item.previewMeta.imageHeight ?? 0)")
+    return item
+}
+
 // MARK: - Test Cases
 
 let tests: [(name: String, body: () throws -> Void)] = [
@@ -778,6 +802,83 @@ let tests: [(name: String, body: () throws -> Void)] = [
             imageFormat: "TIFF"
         )
         try assertEqual(rtf.contentType, .rtf)
+    }),
+
+    ("Image metadata: direct PNG and original pixels survive thumbnail generation", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let png = makeSamplePNG(width: 4096, height: 2048)
+        let item = try captureImage(db) { $0.setData(png, forType: .png) }
+        try assertEqual(item.previewMeta.imageByteSize, Int64(png.count))
+        try assertEqual(item.previewMeta.imageWidth, 4096)
+        try assertEqual(item.previewMeta.imageHeight, 2048)
+        try assertTrue(item.thumbnailPath != nil)
+    }),
+    ("Image metadata: PNG + TIFF + HTML counts only PNG", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let png = makeSamplePNG()
+        let tiff = NSBitmapImageRep(data: png)!.tiffRepresentation!
+        let item = try captureImage(db) { board in
+            let entry = NSPasteboardItem()
+            entry.setData(tiff, forType: .tiff)
+            entry.setData(png, forType: .png)
+            entry.setString("<img src='image.png'>", forType: .html)
+            board.writeObjects([entry])
+        }
+        try assertEqual(item.previewMeta.imageByteSize, Int64(png.count))
+        try assertTrue(item.byteSize > png.count)
+    }),
+    ("Image metadata: file URL alone records logical bytes beyond the ingestion cap", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("large.png")
+        try makeSamplePNG().write(to: url)
+        let file = try FileHandle(forWritingTo: url)
+        let size = ClioConstants.maxSingleRepresentationBytes + 1
+        try file.truncate(atOffset: UInt64(size))
+        try file.close()
+        let item = try captureImage(db) { $0.writeObjects([url as NSURL]) }
+        try assertEqual(item.previewMeta.imageByteSize, Int64(size))
+        try assertTrue(item.byteSize < 4096)
+    }),
+    ("Image metadata: Finder file beats preview, survives deletion and database reopen", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("original.png")
+        let png = makeSamplePNG(width: 2500, height: 1600)
+        try png.write(to: url)
+        let item = try captureImage(db) { board in
+            let entry = NSPasteboardItem()
+            entry.setString(url.absoluteString, forType: .fileURL)
+            entry.setData(makeSamplePNG(width: 64, height: 64), forType: .png)
+            board.writeObjects([entry])
+        }
+        try FileManager.default.removeItem(at: url)
+        let reopened = try DatabaseManager(baseDirectory: dir)
+        let meta = try reopened.fetchHistory().first?.previewMeta
+        try assertEqual(meta?.imageByteSize, Int64(png.count))
+        try assertEqual(meta?.imageWidth, 2500)
+        try assertEqual(meta?.imageHeight, 1600)
+        try assertTrue(item.byteSize != png.count)
+    }),
+    ("Image metadata: legacy cards never infer size or dimensions from previews", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let png = makeSamplePNG()
+        let item = try captureImage(db) { $0.setData(png, forType: .png) }
+        try MainActor.assumeIsolated {
+            let card = ClipCardViewItem()
+            _ = card.view
+            var legacy = item
+            legacy.previewMetaJSON = "{}"
+            legacy.title = "图片"
+            for (row, expected) in [(item, "800 × 600 · " + ByteCountFormatter.string(fromByteCount: Int64(png.count), countStyle: .file)), (legacy, "图片")] {
+                card.configure(with: row, index: 0, storage: db, boardColorHex: nil, showShortcutHint: false)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+                try assertEqual(card.layoutSnapshot().imageSizeText, expected)
+            }
+        }
     }),
 
     ("Issue 3B: ClipCardViewItem preserves header, time & source app on image cards", {

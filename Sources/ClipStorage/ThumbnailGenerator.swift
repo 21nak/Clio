@@ -59,12 +59,10 @@ public enum ThumbnailGenerator {
             return nil
         }
 
-        let finalW = originalWidth > 0 ? originalWidth : cgThumbnail.width
-        let finalH = originalHeight > 0 ? originalHeight : cgThumbnail.height
         return ThumbnailResult(
             jpegData: mutableData as Data,
-            originalWidth: finalW,
-            originalHeight: finalH
+            originalWidth: originalWidth,
+            originalHeight: originalHeight
         )
     }
 
