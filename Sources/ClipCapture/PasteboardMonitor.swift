@@ -166,6 +166,17 @@ public final class PasteboardMonitor: @unchecked Sendable {
             fileURLs = urls
         }
 
+        // Snapshot logical bytes before queued ingestion or TIFF storage conversion.
+        let imageByteSize: Int64?
+        if recordImages, fileURLs.count == 1, let url = fileURLs.first,
+           ImageTypeSupport.isImageFileURL(url),
+           let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+           values.isRegularFile == true {
+            imageByteSize = values.fileSize.map(Int64.init)
+        } else {
+            imageByteSize = nil
+        }
+
         for allowedType in Self.allowedUTIs {
             var uti = allowedType.rawValue
             guard rawTypes.contains(uti) else { continue }
@@ -274,6 +285,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
                 hasHTML: capturedHasHTML,
                 htmlContent: capturedHTMLContent,
                 fileURLs: capturedFileURLs,
+                fileImageBytes: imageByteSize,
                 recordImages: recordImages,
                 fetchLinkMetadata: fetchLinkMetadata,
                 bundleID: bundleID,
@@ -323,6 +335,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
         hasHTML: Bool,
         htmlContent: String?,
         fileURLs: [URL],
+        fileImageBytes: Int64?,
         recordImages: Bool,
         fetchLinkMetadata: Bool,
         bundleID: String?,
@@ -331,8 +344,7 @@ public final class PasteboardMonitor: @unchecked Sendable {
     ) {
         let accentHex = AppIconColorExtractor.shared.dominantAccentHex(forBundleID: bundleID)
 
-        // If a single local image file was copied without raw raster bytes on the pasteboard,
-        // load its image bytes off the main thread so thumbnails, dimensions, pixel hash & OCR work seamlessly.
+        let original = representations.first { ImageTypeSupport.isImageUTI($0.uti) }
         var representations = representations
         if let index = representations.firstIndex(where: { $0.uti == "public.tiff" }),
            let png = ClipboardImage.compactPNG(from: representations[index].data) {
@@ -369,8 +381,21 @@ public final class PasteboardMonitor: @unchecked Sendable {
 
         let policy = deduplicationPolicyProvider()
         var previewMeta = classification.previewMeta
-        if classification.contentType == .image, let resolvedImageData {
-            previewMeta.imagePixelHash = ImagePixelHasher.pixelHash(from: resolvedImageData)
+        if classification.contentType == .image {
+            if let url = fileURLs.first {
+                previewMeta.imageByteSize = fileImageBytes
+                // Finder can also supply a smaller raster preview. Only trust the file header.
+                if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                   let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+                    previewMeta.imageWidth = props[kCGImagePropertyPixelWidth] as? Int
+                    previewMeta.imageHeight = props[kCGImagePropertyPixelHeight] as? Int
+                }
+            } else {
+                previewMeta.imageByteSize = original.map { Int64($0.data.count) }
+            }
+            if let resolvedImageData {
+                previewMeta.imagePixelHash = ImagePixelHasher.pixelHash(from: resolvedImageData)
+            }
         }
 
         let contentHash = computeContentHash(

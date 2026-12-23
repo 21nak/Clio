@@ -20,6 +20,7 @@ final class DependencyContainer {
     let hotKeyManager: GlobalHotKeyManager
     let statusBarController: StatusBarController
 
+    private let updater = AutomaticUpdater()
     private var gcTimer: Timer?
     private var registeredHotKey: HotKeyCombo
     private var activeDeduplicationPolicy: DeduplicationPolicy
@@ -134,6 +135,7 @@ final class DependencyContainer {
             Task { @MainActor in
                 shelf?.setHideFromScreenCapture(updated.hideFromScreenCapture)
                 guard let self else { return }
+                self.updater.setEnabled(self.settingsStore.current.automaticUpdates)
                 if self.activeDeduplicationPolicy != newDedupPolicy {
                     self.activeDeduplicationPolicy = newDedupPolicy
                     DispatchQueue.global(qos: .utility).async {
@@ -154,6 +156,7 @@ final class DependencyContainer {
 
     func startServices() {
         monitor.start()
+        updater.setEnabled(settingsStore.current.automaticUpdates)
 
         let shelf = shelfController
         let initialHotKey = settingsStore.current.toggleShelfHotKey
@@ -183,6 +186,7 @@ final class DependencyContainer {
         gcTimer = nil
         monitor.stop()
         hotKeyManager.unregister()
+        updater.finishOnQuit(enabled: settingsStore.current.automaticUpdates)
     }
 
     private func runRetentionGC() {

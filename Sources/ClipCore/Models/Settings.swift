@@ -140,6 +140,7 @@ public struct HotKeyCombo: Codable, Sendable, Equatable {
 public struct ClioSettings: Codable, Sendable, Equatable {
     public var ignoredBundleIDs: Set<String>
     public var retentionPolicy: RetentionPolicy
+    public var automaticUpdates: Bool
     public var recordImages: Bool
     public var deduplicationPolicy: DeduplicationPolicy
     public var moveToTopOnPaste: Bool
@@ -162,6 +163,7 @@ public struct ClioSettings: Codable, Sendable, Equatable {
     public init(
         ignoredBundleIDs: Set<String> = ClioSettings.defaultIgnoredBundleIDs,
         retentionPolicy: RetentionPolicy = .default,
+        automaticUpdates: Bool = true,
         recordImages: Bool = true,
         deduplicationPolicy: DeduplicationPolicy = .default,
         moveToTopOnPaste: Bool = true,
@@ -171,6 +173,7 @@ public struct ClioSettings: Codable, Sendable, Equatable {
     ) {
         self.ignoredBundleIDs = ignoredBundleIDs
         self.retentionPolicy = retentionPolicy
+        self.automaticUpdates = automaticUpdates
         self.recordImages = recordImages
         self.deduplicationPolicy = deduplicationPolicy
         self.moveToTopOnPaste = moveToTopOnPaste
@@ -183,6 +186,7 @@ public struct ClioSettings: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.ignoredBundleIDs = try c.decodeIfPresent(Set<String>.self, forKey: .ignoredBundleIDs) ?? Self.defaultIgnoredBundleIDs
         self.retentionPolicy = try c.decodeIfPresent(RetentionPolicy.self, forKey: .retentionPolicy) ?? .default
+        self.automaticUpdates = try c.decodeIfPresent(Bool.self, forKey: .automaticUpdates) ?? true
         self.recordImages = try c.decodeIfPresent(Bool.self, forKey: .recordImages) ?? true
         self.deduplicationPolicy = try c.decodeIfPresent(DeduplicationPolicy.self, forKey: .deduplicationPolicy) ?? .default
         self.moveToTopOnPaste = try c.decodeIfPresent(Bool.self, forKey: .moveToTopOnPaste) ?? true

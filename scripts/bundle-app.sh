@@ -61,9 +61,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.2.0</string>
+    <string>1.3.0</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -75,6 +75,14 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+if [[ "$CONFIG" == release ]]; then
+  strip -S "$MACOS_DIR/Clio"
+  if LC_ALL=C grep -aFq '/Users/' "$MACOS_DIR/Clio"; then
+    echo "Refusing to package a binary with local user paths" >&2
+    exit 1
+  fi
+fi
 
 SIGN_IDENTITY="${CLIO_SIGN_IDENTITY:-Clio Local Dev}"
 if security find-identity -p codesigning 2>/dev/null | grep -Fq "\"$SIGN_IDENTITY\""; then

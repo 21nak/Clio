@@ -86,9 +86,119 @@ func makeTextPNG(text: String) -> Data {
     return rep.representation(using: .png, properties: [:])!
 }
 
+func captureImage(_ db: DatabaseManager, write: (NSPasteboard) -> Void) throws -> ClipItem {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let monitor = PasteboardMonitor(storage: db, pasteboard: board)
+    let captured = DispatchSemaphore(value: 0)
+    monitor.onClipCaptured = { _ in captured.signal() }
+    monitor.start()
+    defer { monitor.stop() }
+    board.clearContents()
+    write(board)
+    let deadline = Date().addingTimeInterval(5)
+    while captured.wait(timeout: .now()) != .success {
+        try assertTrue(Date() < deadline, "Capture timed out")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+    guard let item = try db.fetchHistory().first else { throw AssertionError(message: "Missing image") }
+    try assertEqual(item.contentType, .image)
+    let reps = try db.fetchRepresentations(forItemID: item.id)
+    try assertEqual(item.byteSize, reps.reduce(Int64(0)) { $0 + $1.byteSize })
+    try assertEqual(try db.storageStats().itemCount, 1)
+    print("    image=\(item.previewMeta.imageByteSize ?? -1) stored=\(item.byteSize) pixels=\(item.previewMeta.imageWidth ?? 0)×\(item.previewMeta.imageHeight ?? 0)")
+    return item
+}
+
+final class OfflineProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet)) }
+    override func stopLoading() {}
+}
+
+func releaseFixture(prerelease: Bool = false, draft: Bool = false, host: String = "github.com") -> Data {
+    #if arch(arm64)
+    let arch = "arm64"
+    #else
+    let arch = "x86_64"
+    #endif
+    let name = "Clio-v1.10.0-macos-\(arch).zip"
+    return Data("""
+    {"tag_name":"v1.10.0","draft":\(draft),"prerelease":\(prerelease),"assets":[{
+      "name":"\(name)","size":3,"digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "browser_download_url":"https://\(host)/21nak/Clio/releases/download/v1.10.0/\(name)"}]}
+    """.utf8)
+}
+
 // MARK: - Test Cases
 
 let tests: [(name: String, body: () throws -> Void)] = [
+    ("Updates: default on for fresh and legacy settings, opt-out persists", {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = dir.appendingPathComponent("settings").path
+        let defaults = UserDefaults(suiteName: suite)!
+        try assertTrue(SettingsStore(defaults: defaults).current.automaticUpdates)
+        let legacy = try JSONDecoder().decode(ClioSettings.self, from: Data("{}".utf8))
+        try assertTrue(legacy.automaticUpdates)
+        SettingsStore(defaults: defaults).update { $0.automaticUpdates = false }
+        try assertTrue(!SettingsStore(defaults: UserDefaults(suiteName: suite)!).current.automaticUpdates)
+    }),
+    ("Updates: reject missing digest and unexpected release paths", {
+        let fixture = String(decoding: releaseFixture(), as: UTF8.self)
+        for changed in [fixture.replacingOccurrences(of: "sha256:", with: ""),
+                        fixture.replacingOccurrences(of: "/21nak/Clio/", with: "/other/Clio/"),
+                        fixture.replacingOccurrences(of: "https://", with: "http://")] {
+            do {
+                _ = try ReleaseUpdate.parse(Data(changed.utf8), current: "1.0.0")
+                throw AssertionError(message: "Accepted unexpected release metadata")
+            } catch is URLError {}
+        }
+    }),
+    ("Updates: numeric comparison and matching official ZIP integrity", {
+        guard let update = try ReleaseUpdate.parse(releaseFixture(), current: "1.9.9") else {
+            throw AssertionError(message: "Expected update")
+        }
+        try assertEqual(update.version, "1.10.0")
+        try update.verify(Data("abc".utf8))
+        for invalid in ["abc!", "abd"] {
+            do {
+                try update.verify(Data(invalid.utf8))
+                throw AssertionError(message: "Accepted damaged download")
+            } catch is URLError {}
+        }
+        do {
+            _ = try ReleaseUpdate.parse(releaseFixture(host: "example.org"), current: "1.0.0")
+            throw AssertionError(message: "Accepted unofficial download")
+        } catch is URLError {}
+    }),
+    ("Updates: current and newer installs never downgrade", {
+        for current in ["1.10.0", "2.0.0"] {
+            try assertTrue(try ReleaseUpdate.parse(releaseFixture(), current: current) == nil)
+        }
+    }),
+    ("Updates: skip drafts and prereleases", {
+        for data in [releaseFixture(draft: true), releaseFixture(prerelease: true)] {
+            try assertTrue(try ReleaseUpdate.parse(data, current: "1.0.0") == nil)
+        }
+    }),
+    ("Updates: offline is not reported as up to date", {
+        let offline = DispatchSemaphore(value: 0)
+        Task.detached {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [OfflineProtocol.self]
+            do {
+                _ = try await ReleaseUpdate.check(current: "1.0.0", session: URLSession(configuration: config))
+            } catch let error as URLError where error.code == .notConnectedToInternet {
+                offline.signal()
+            } catch {
+                print("Unexpected offline error: \(error)")
+            }
+        }
+        try assertEqual(offline.wait(timeout: .now() + 5), .success)
+    }),
     ("PrivacyGuard: concealed, transient, 1Password, internal & blacklist", {
         let g = PrivacyGuard(ignoredBundleIDs: ["com.1password.1password", "com.apple.Passwords"])
         try assertTrue(g.shouldIgnore(pasteboardTypes: ["public.utf8-plain-text", "org.nspasteboard.ConcealedType"], sourceBundleID: "com.apple.Safari"))
@@ -778,6 +888,83 @@ let tests: [(name: String, body: () throws -> Void)] = [
             imageFormat: "TIFF"
         )
         try assertEqual(rtf.contentType, .rtf)
+    }),
+
+    ("Image metadata: direct PNG and original pixels survive thumbnail generation", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let png = makeSamplePNG(width: 4096, height: 2048)
+        let item = try captureImage(db) { $0.setData(png, forType: .png) }
+        try assertEqual(item.previewMeta.imageByteSize, Int64(png.count))
+        try assertEqual(item.previewMeta.imageWidth, 4096)
+        try assertEqual(item.previewMeta.imageHeight, 2048)
+        try assertTrue(item.thumbnailPath != nil)
+    }),
+    ("Image metadata: PNG + TIFF + HTML counts only PNG", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let png = makeSamplePNG()
+        let tiff = NSBitmapImageRep(data: png)!.tiffRepresentation!
+        let item = try captureImage(db) { board in
+            let entry = NSPasteboardItem()
+            entry.setData(tiff, forType: .tiff)
+            entry.setData(png, forType: .png)
+            entry.setString("<img src='image.png'>", forType: .html)
+            board.writeObjects([entry])
+        }
+        try assertEqual(item.previewMeta.imageByteSize, Int64(png.count))
+        try assertTrue(item.byteSize > png.count)
+    }),
+    ("Image metadata: file URL alone records logical bytes beyond the ingestion cap", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("large.png")
+        try makeSamplePNG().write(to: url)
+        let file = try FileHandle(forWritingTo: url)
+        let size = ClioConstants.maxSingleRepresentationBytes + 1
+        try file.truncate(atOffset: UInt64(size))
+        try file.close()
+        let item = try captureImage(db) { $0.writeObjects([url as NSURL]) }
+        try assertEqual(item.previewMeta.imageByteSize, Int64(size))
+        try assertTrue(item.byteSize < 4096)
+    }),
+    ("Image metadata: Finder file beats preview, survives deletion and database reopen", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("original.png")
+        let png = makeSamplePNG(width: 2500, height: 1600)
+        try png.write(to: url)
+        let item = try captureImage(db) { board in
+            let entry = NSPasteboardItem()
+            entry.setString(url.absoluteString, forType: .fileURL)
+            entry.setData(makeSamplePNG(width: 64, height: 64), forType: .png)
+            board.writeObjects([entry])
+        }
+        try FileManager.default.removeItem(at: url)
+        let reopened = try DatabaseManager(baseDirectory: dir)
+        let meta = try reopened.fetchHistory().first?.previewMeta
+        try assertEqual(meta?.imageByteSize, Int64(png.count))
+        try assertEqual(meta?.imageWidth, 2500)
+        try assertEqual(meta?.imageHeight, 1600)
+        try assertTrue(item.byteSize != png.count)
+    }),
+    ("Image metadata: legacy cards never infer size or dimensions from previews", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let png = makeSamplePNG()
+        let item = try captureImage(db) { $0.setData(png, forType: .png) }
+        try MainActor.assumeIsolated {
+            let card = ClipCardViewItem()
+            _ = card.view
+            var legacy = item
+            legacy.previewMetaJSON = "{}"
+            legacy.title = "图片"
+            for (row, expected) in [(item, "800 × 600 · " + ByteCountFormatter.string(fromByteCount: Int64(png.count), countStyle: .file)), (legacy, "图片")] {
+                card.configure(with: row, index: 0, storage: db, boardColorHex: nil, showShortcutHint: false)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+                try assertEqual(card.layoutSnapshot().imageSizeText, expected)
+            }
+        }
     }),
 
     ("Issue 3B: ClipCardViewItem preserves header, time & source app on image cards", {

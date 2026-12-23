@@ -58,12 +58,11 @@
 
 ## 直接下载安装（macOS 14.0+，Apple Silicon）
 
-前往 **[GitHub Releases](https://github.com/21nak/Clio/releases/latest)** 下载最新的 `.dmg` 或 `.zip`，将 **Clio.app** 拖入 `/Applications`，首次打开前在终端执行一次以下命令移除未公证应用的隔离属性：
+前往 **[GitHub Releases](https://github.com/21nak/Clio/releases/latest)** 下载最新的 `.dmg` 或 `.zip`，将 **Clio.app** 拖入 `/Applications`。
 
-```bash
-xattr -cr /Applications/Clio.app
-open /Applications/Clio.app
-```
+1.2.0 及更早版本需先手动升级一次。「偏好设置 → 通用 → 自动更新」默认开启。启动时和每隔 24 小时后台检查 GitHub 正式版，有新版自动下载 ZIP，不发送剪贴板内容。关闭会取消检查、下载并丢弃待安装版本。不弹窗、不强制重启。
+
+Clio 通过 HTTPS 下载官方 GitHub 正式版的 `Clio-vX.Y.Z-macos-arm64.zip`，包内 `Clio.app` 版本须与标签一致。GitHub 提供的大小和 SHA-256 只能检查下载完整性，**不能证明发布者身份**。正常退出时，Clio 校验应用标识、版本和 macOS 代码签名，保留下载隔离标记。只有通过 Gatekeeper 检查且安装位置可写时才替换。未公证的构建可能被拒绝，此时保留旧版。
 
 ## 从源码编译
 
@@ -85,8 +84,6 @@ open /Applications/Clio.app
 
 如需支持选中卡片后自动向目标应用发送 `⌘V` 直接粘贴，请在系统设置中授予 **Clio** 权限：
 **系统设置 → 隐私与安全性 → 辅助功能**。
-
-*（如果是下载的未公证/自签名构建包，首次打开前可执行一次 `xattr -cr /Applications/Clio.app` 移除隔离属性。）*
 
 ## 致谢
 
