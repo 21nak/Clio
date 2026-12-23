@@ -1,5 +1,6 @@
 import AppKit
 import ClipCapture
+import ClipCore
 import ClipUI
 import Foundation
 
@@ -17,6 +18,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.container = container
             container.startServices()
         } catch {
+            if CommandLine.arguments.contains(AutomaticUpdater.updateLaunch) {
+                NSApp.terminate(nil)
+                return
+            }
             let alert = NSAlert()
             alert.messageText = "Clio 启动失败"
             alert.informativeText = "初始化本地存储引擎时出错：\(error.localizedDescription)"
@@ -24,6 +29,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.runModal()
             NSApplication.shared.terminate(nil)
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        container?.restarting == true ? .terminateCancel : .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {

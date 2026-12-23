@@ -19,19 +19,19 @@ package struct ReleaseUpdate: Sendable {
     }
 
     package let version: String
-    let url: URL
+    package let url: URL
     private let size: Int
-    private let digest: String
+    let digest: String
 
     private static let latest = URL(string: "https://api.github.com/repos/21nak/Clio/releases/latest")!
 
-    package static func check(current: String, session: URLSession) async throws -> Self? {
+    package static func latestRelease(current: String, session: URLSession) async throws -> (Self?, Data) {
         let request = URLRequest(url: latest, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         let (data, response) = try await session.data(for: request)
         guard response.url == latest, (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw URLError(.badServerResponse)
         }
-        return try parse(data, current: current)
+        return (try parse(data, current: current), data)
     }
 
     package static func parse(_ data: Data, current: String) throws -> Self? {
@@ -57,7 +57,8 @@ package struct ReleaseUpdate: Sendable {
         let url = URL(string: "https://github.com/21nak/Clio/releases/download/\(tag)/\(name)")!
         guard let asset = release.assets.first(where: { $0.name == name }),
               asset.browser_download_url == url.absoluteString, (1...64 * 1024 * 1024).contains(asset.size),
-              let digest = asset.digest, digest.hasPrefix("sha256:") else {
+              let digest = asset.digest, digest.hasPrefix("sha256:"), digest.count == 71,
+              digest.dropFirst(7).allSatisfy(\.isHexDigit) else {
             throw URLError(.cannotParseResponse)
         }
         return Self(version: version, url: url, size: asset.size, digest: digest)
@@ -70,17 +71,59 @@ package struct ReleaseUpdate: Sendable {
         }
     }
 
-    package func fetch(session: URLSession) async throws -> DownloadedUpdate {
+    package func download(session: URLSession, to cache: URL) async throws -> URL {
+        let zip = cache.appendingPathComponent(url.lastPathComponent)
+        if FileManager.default.fileExists(atPath: zip.path), (try? await validateArchive(zip)) != nil { return zip }
         let (file, response) = try await session.download(from: url)
         defer { try? FileManager.default.removeItem(at: file) }
         try validateDownload(response)
-        guard try file.resourceValues(forKeys: [.fileSizeKey]).fileSize == size else {
+        let archive = try validatedBytes(file)
+        try Task.checkCancellation()
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try archive.write(to: zip, options: .atomic)
+        try quarantine(zip)
+        // Retain only the newest archive managed by this updater.
+        for old in try FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: [.isRegularFileKey])
+            where old != zip && old.lastPathComponent.hasPrefix("Clio-") && old.pathExtension == "zip" {
+            if (try? old.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                try? FileManager.default.removeItem(at: old)
+            }
+        }
+        return zip
+    }
+
+    private func validatedBytes(_ file: URL) throws -> Data {
+        let attrs = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+        guard attrs.isSymbolicLink == false, attrs.isRegularFile == true, attrs.fileSize == size else {
             throw URLError(.cannotDecodeContentData)
         }
-        let archive = try Data(contentsOf: file)
-        try verify(archive)
-        try Task.checkCancellation()
-        return DownloadedUpdate(version: version, archive: archive, source: url)
+        let data = try Data(contentsOf: file)
+        try verify(data)
+        return data
+    }
+
+    package func validateArchive(_ file: URL) async throws {
+        _ = try validatedBytes(file)
+        try quarantine(file)
+    }
+
+    // Archive Utility may move the archive after opening. Keep the verified cache intact.
+    func manualCopy(_ file: URL) async throws -> URL {
+        let bytes = try validatedBytes(file)
+        let folder = URL.downloadsDirectory.appendingPathComponent("Clio-\(version)-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let copy = folder.appendingPathComponent(url.lastPathComponent)
+        try bytes.write(to: copy, options: .withoutOverwriting)
+        try quarantine(copy)
+        return copy
+    }
+
+    private func quarantine(_ file: URL) throws {
+        var file = file
+        var values = URLResourceValues()
+        values.quarantineProperties = [kLSQuarantineTypeKey as String: kLSQuarantineTypeWebDownload as String,
+                                       kLSQuarantineDataURLKey as String: url]
+        try file.setResourceValues(values)
     }
 
     private func validateDownload(_ response: URLResponse) throws {
@@ -90,34 +133,27 @@ package struct ReleaseUpdate: Sendable {
             throw URLError(.badServerResponse)
         }
     }
-}
 
-// The release digest checks integrity, not publisher identity. Keep the download quarantined.
-package struct DownloadedUpdate: Sendable {
-    fileprivate let version: String
-    fileprivate let archive: Data
-    fileprivate let source: URL
+    enum InstallError: Error { case rejected, invalid, rollbackFailed }
 
-    func install(over app: URL, current: String) throws {
+    // Keep system assessment off the UI thread. A matching GitHub digest is not publisher authentication.
+    func prepare(zip: URL, app: URL) async throws -> URL {
         let fm = FileManager.default
         guard app.pathExtension == "app", try app.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
               Bundle(url: app)?.bundleIdentifier == "com.clio.app" else { throw CocoaError(.fileWriteNoPermission) }
         let folder = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: app, create: true)
-        defer { try? fm.removeItem(at: folder) }
-        var zip = folder.appendingPathComponent("update.zip")
-        try archive.write(to: zip)
-        var quarantine = URLResourceValues()
-        quarantine.quarantineProperties = [
-            kLSQuarantineTypeKey as String: kLSQuarantineTypeWebDownload as String,
-            kLSQuarantineDataURLKey as String: source
-        ]
-        try zip.setResourceValues(quarantine)
+        var prepared = false
+        defer { if !prepared { try? fm.removeItem(at: folder) } }
+        let archive = folder.appendingPathComponent("update.zip")
+        try validatedBytes(zip).write(to: archive)
+        try quarantine(archive)
+        try Task.checkCancellation()
         let unpack = Process()
         unpack.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        unpack.arguments = ["-x", "-k", zip.path, folder.path]
+        unpack.arguments = ["-x", "-k", archive.path, folder.path]
         try unpack.run()
         unpack.waitUntilExit()
-        var candidate = folder.appendingPathComponent("Clio.app")
+        let candidate = folder.appendingPathComponent("Clio.app")
         var code: SecStaticCode?
         let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode)
         guard unpack.terminationStatus == 0,
@@ -126,18 +162,24 @@ package struct DownloadedUpdate: Sendable {
               Bundle(url: candidate)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == version,
               SecStaticCodeCreateWithPath(candidate as CFURL, [], &code) == errSecSuccess, let code,
               SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess else {
-            throw CocoaError(.fileReadCorruptFile)
+            throw InstallError.invalid
         }
-        if try candidate.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties == nil {
-            try candidate.setResourceValues(quarantine)
-        }
+        try quarantine(candidate)
+        try Task.checkCancellation()
         // A valid code signature alone does not mean Gatekeeper will allow the next launch.
         let assessment = Process()
         assessment.executableURL = URL(fileURLWithPath: "/usr/sbin/spctl")
         assessment.arguments = ["--assess", "--type", "execute", candidate.path]
         try assessment.run()
         assessment.waitUntilExit()
-        guard assessment.terminationStatus == 0 else { throw CocoaError(.fileReadNoPermission) }
+        guard assessment.terminationStatus == 0 else { throw InstallError.rejected }
+        try Task.checkCancellation()
+        prepared = true
+        return folder
+    }
+
+    @MainActor package static func replace(app: URL, folder: URL, current: String, launch: @MainActor () async throws -> Void) async throws {
+        let candidate = folder.appendingPathComponent("Clio.app")
         // Check the on-disk version, not cached Bundle.main, in case of a manual upgrade.
         let info = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
         let plist = try PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any]
@@ -145,6 +187,14 @@ package struct DownloadedUpdate: Sendable {
               plist?["CFBundleIdentifier"] as? String == "com.clio.app",
               renamex_np(candidate.path, app.path, UInt32(RENAME_SWAP)) == 0 else {
             throw CocoaError(.fileWriteUnknown)
+        }
+        do {
+            try await launch()
+        } catch {
+            guard renamex_np(candidate.path, app.path, UInt32(RENAME_SWAP)) == 0 else {
+                throw InstallError.rollbackFailed
+            }
+            throw error
         }
     }
 }

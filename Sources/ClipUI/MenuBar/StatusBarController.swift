@@ -91,6 +91,10 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - NSMenuDelegate
 
+    package private(set) var menuOpen = false
+    public func menuWillOpen(_ menu: NSMenu) { menuOpen = true }
+    public func menuDidClose(_ menu: NSMenu) { menuOpen = false }
+
     public func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         updateIcon()
