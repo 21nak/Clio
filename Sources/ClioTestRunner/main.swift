@@ -168,7 +168,7 @@ let tests: [(name: String, body: () throws -> Void)] = [
             let session = URLSession(configuration: config)
             do {
                 guard let release = try ReleaseUpdate.parse(releaseFixture(), current: "1.0.0") else { return }
-                let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+                let key = P256.Signing.PrivateKey().publicKey.x963Representation
                 for anchor in [nil, key] {
                     do {
                         _ = try await release.fetch(session: session, publicKey: anchor)

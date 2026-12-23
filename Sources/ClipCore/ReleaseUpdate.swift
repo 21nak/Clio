@@ -82,8 +82,11 @@ package struct ReleaseUpdate: Sendable {
         guard let publicKey else { throw URLError(.userAuthenticationRequired) }
         let (signature, signatureResponse) = try await session.data(from: url.appendingPathExtension("sig"))
         try validateDownload(signatureResponse)
-        let key = try Curve25519.Signing.PublicKey(rawRepresentation: publicKey)
-        guard key.isValidSignature(signature, for: archive) else { throw URLError(.noPermissionsToReadFile) }
+        let key = try P256.Signing.PublicKey(x963Representation: publicKey)
+        guard let signed = try? P256.Signing.ECDSASignature(derRepresentation: signature),
+              key.isValidSignature(signed, for: archive) else {
+            throw URLError(.noPermissionsToReadFile)
+        }
         return SignedUpdate(version: version, archive: archive, publicKey: publicKey)
     }
 

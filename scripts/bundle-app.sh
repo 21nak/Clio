@@ -76,6 +76,15 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+plutil -insert ClioUpdatePublicKey -string "$(<scripts/update-public-key.txt)" "$CONTENTS_DIR/Info.plist"
+if [[ "$CONFIG" == release ]]; then
+  strip -S "$MACOS_DIR/Clio"
+  if LC_ALL=C grep -aFq '/Users/' "$MACOS_DIR/Clio"; then
+    echo "Refusing to package a binary with local user paths" >&2
+    exit 1
+  fi
+fi
+
 SIGN_IDENTITY="${CLIO_SIGN_IDENTITY:-Clio Local Dev}"
 if security find-identity -p codesigning 2>/dev/null | grep -Fq "\"$SIGN_IDENTITY\""; then
   echo "==> Code signing $APP_DIR with fixed identity \"$SIGN_IDENTITY\" (preserves Accessibility TCC across rebuilds)..."
