@@ -5,7 +5,6 @@ import ClipEnrichment
 import ClipStorage
 import ClipUI
 import CoreGraphics
-import CryptoKit
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -118,19 +117,6 @@ final class OfflineProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-final class InvalidSignatureProtocol: URLProtocol, @unchecked Sendable {
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func startLoading() {
-        let url = request.url!
-        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: url.pathExtension == "sig" ? Data(repeating: 0, count: 64) : Data("abc".utf8))
-        client?.urlProtocolDidFinishLoading(self)
-    }
-    override func stopLoading() {}
-}
-
 func releaseFixture(prerelease: Bool = false, draft: Bool = false, host: String = "github.com") -> Data {
     #if arch(arm64)
     let arch = "arm64"
@@ -160,25 +146,16 @@ let tests: [(name: String, body: () throws -> Void)] = [
         SettingsStore(defaults: defaults).update { $0.automaticUpdates = false }
         try assertTrue(!SettingsStore(defaults: UserDefaults(suiteName: suite)!).current.automaticUpdates)
     }),
-    ("Updates: matching SHA-256 cannot substitute for a trusted signature", {
-        let rejected = DispatchSemaphore(value: 0)
-        Task.detached {
-            let config = URLSessionConfiguration.ephemeral
-            config.protocolClasses = [InvalidSignatureProtocol.self]
-            let session = URLSession(configuration: config)
+    ("Updates: reject missing digest and unexpected release paths", {
+        let fixture = String(decoding: releaseFixture(), as: UTF8.self)
+        for changed in [fixture.replacingOccurrences(of: "sha256:", with: ""),
+                        fixture.replacingOccurrences(of: "/21nak/Clio/", with: "/other/Clio/"),
+                        fixture.replacingOccurrences(of: "https://", with: "http://")] {
             do {
-                guard let release = try ReleaseUpdate.parse(releaseFixture(), current: "1.0.0") else { return }
-                let key = P256.Signing.PrivateKey().publicKey.x963Representation
-                for anchor in [nil, key] {
-                    do {
-                        _ = try await release.fetch(session: session, publicKey: anchor)
-                        return
-                    } catch let error as URLError where error.code == (anchor == nil ? .userAuthenticationRequired : .noPermissionsToReadFile) {}
-                }
-                rejected.signal()
-            } catch { print("Unexpected verification error: \(error)") }
+                _ = try ReleaseUpdate.parse(Data(changed.utf8), current: "1.0.0")
+                throw AssertionError(message: "Accepted unexpected release metadata")
+            } catch is URLError {}
         }
-        try assertEqual(rejected.wait(timeout: .now() + 5), .success)
     }),
     ("Updates: numeric comparison and matching official ZIP integrity", {
         guard let update = try ReleaseUpdate.parse(releaseFixture(), current: "1.9.9") else {

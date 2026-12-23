@@ -1,3 +1,4 @@
+import CoreServices
 import Security
 import CryptoKit
 import Foundation
@@ -69,7 +70,7 @@ package struct ReleaseUpdate: Sendable {
         }
     }
 
-    package func fetch(session: URLSession, publicKey: Data?) async throws -> SignedUpdate {
+    package func fetch(session: URLSession) async throws -> DownloadedUpdate {
         let (file, response) = try await session.download(from: url)
         defer { try? FileManager.default.removeItem(at: file) }
         try validateDownload(response)
@@ -79,15 +80,7 @@ package struct ReleaseUpdate: Sendable {
         let archive = try Data(contentsOf: file)
         try verify(archive)
         try Task.checkCancellation()
-        guard let publicKey else { throw URLError(.userAuthenticationRequired) }
-        let (signature, signatureResponse) = try await session.data(from: url.appendingPathExtension("sig"))
-        try validateDownload(signatureResponse)
-        let key = try P256.Signing.PublicKey(x963Representation: publicKey)
-        guard let signed = try? P256.Signing.ECDSASignature(derRepresentation: signature),
-              key.isValidSignature(signed, for: archive) else {
-            throw URLError(.noPermissionsToReadFile)
-        }
-        return SignedUpdate(version: version, archive: archive, publicKey: publicKey)
+        return DownloadedUpdate(version: version, archive: archive, source: url)
     }
 
     private func validateDownload(_ response: URLResponse) throws {
@@ -99,11 +92,11 @@ package struct ReleaseUpdate: Sendable {
     }
 }
 
-// Keep only authenticated bytes in memory. No mutable staged app survives until quit.
-package struct SignedUpdate: Sendable {
+// The release digest checks integrity, not publisher identity. Keep the download quarantined.
+package struct DownloadedUpdate: Sendable {
     fileprivate let version: String
     fileprivate let archive: Data
-    fileprivate let publicKey: Data
+    fileprivate let source: URL
 
     func install(over app: URL, current: String) throws {
         let fm = FileManager.default
@@ -111,31 +104,45 @@ package struct SignedUpdate: Sendable {
               Bundle(url: app)?.bundleIdentifier == "com.clio.app" else { throw CocoaError(.fileWriteNoPermission) }
         let folder = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: app, create: true)
         defer { try? fm.removeItem(at: folder) }
-        let zip = folder.appendingPathComponent("update.zip")
+        var zip = folder.appendingPathComponent("update.zip")
         try archive.write(to: zip)
+        var quarantine = URLResourceValues()
+        quarantine.quarantineProperties = [
+            kLSQuarantineTypeKey as String: kLSQuarantineTypeWebDownload as String,
+            kLSQuarantineDataURLKey as String: source
+        ]
+        try zip.setResourceValues(quarantine)
         let unpack = Process()
         unpack.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         unpack.arguments = ["-x", "-k", zip.path, folder.path]
         try unpack.run()
         unpack.waitUntilExit()
-        let candidate = folder.appendingPathComponent("Clio.app")
+        var candidate = folder.appendingPathComponent("Clio.app")
         var code: SecStaticCode?
-        let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures)
+        let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode)
         guard unpack.terminationStatus == 0,
               try candidate.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
               Bundle(url: candidate)?.bundleIdentifier == "com.clio.app",
-              Bundle(url: candidate)?.object(forInfoDictionaryKey: "ClioUpdatePublicKey") as? String == publicKey.base64EncodedString(),
               Bundle(url: candidate)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == version,
               SecStaticCodeCreateWithPath(candidate as CFURL, [], &code) == errSecSuccess, let code,
               SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess else {
             throw CocoaError(.fileReadCorruptFile)
         }
+        if try candidate.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties == nil {
+            try candidate.setResourceValues(quarantine)
+        }
+        // A valid code signature alone does not mean Gatekeeper will allow the next launch.
+        let assessment = Process()
+        assessment.executableURL = URL(fileURLWithPath: "/usr/sbin/spctl")
+        assessment.arguments = ["--assess", "--type", "execute", candidate.path]
+        try assessment.run()
+        assessment.waitUntilExit()
+        guard assessment.terminationStatus == 0 else { throw CocoaError(.fileReadNoPermission) }
         // Check the on-disk version, not cached Bundle.main, in case of a manual upgrade.
         let info = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
         let plist = try PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any]
         guard plist?["CFBundleShortVersionString"] as? String == current,
               plist?["CFBundleIdentifier"] as? String == "com.clio.app",
-              plist?["ClioUpdatePublicKey"] as? String == publicKey.base64EncodedString(),
               renamex_np(candidate.path, app.path, UInt32(RENAME_SWAP)) == 0 else {
             throw CocoaError(.fileWriteUnknown)
         }

@@ -76,7 +76,6 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-plutil -insert ClioUpdatePublicKey -string "$(<scripts/update-public-key.txt)" "$CONTENTS_DIR/Info.plist"
 if [[ "$CONFIG" == release ]]; then
   strip -S "$MACOS_DIR/Clio"
   if LC_ALL=C grep -aFq '/Users/' "$MACOS_DIR/Clio"; then

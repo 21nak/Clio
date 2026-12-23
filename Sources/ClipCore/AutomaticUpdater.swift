@@ -6,7 +6,7 @@ package final class AutomaticUpdater {
     private let bundle: Bundle
     private let session: URLSession
     private var worker: Task<Void, Never>?
-    private var pending: SignedUpdate?
+    private var pending: DownloadedUpdate?
     private let log = Logger(subsystem: "com.clio.app", category: "updates")
 
     package init(bundle: Bundle = .main, session: URLSession = URLSession(configuration: .ephemeral)) {
@@ -26,13 +26,12 @@ package final class AutomaticUpdater {
             return
         }
         guard worker == nil, let current else { return }
-        let key = (bundle.object(forInfoDictionaryKey: "ClioUpdatePublicKey") as? String).flatMap { Data(base64Encoded: $0) }
         worker = Task { [weak self, session, log] in
             while !Task.isCancelled {
                 do {
                     if let release = try await ReleaseUpdate.check(current: current, session: session) {
                         try Task.checkCancellation()
-                        let update = try await release.fetch(session: session, publicKey: key)
+                        let update = try await release.fetch(session: session)
                         try Task.checkCancellation()
                         self?.pending = update
                         return

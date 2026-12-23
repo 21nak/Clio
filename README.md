@@ -62,15 +62,7 @@ Download the latest `.dmg` or `.zip` from **[GitHub Releases](https://github.com
 
 Clio 1.2.0 and earlier need one manual upgrade. **Settings → General → 自动更新** defaults to on. Clio checks official GitHub stable releases at launch and every 24 hours without sending clipboard data. It downloads newer ZIPs in the background. Turning this off cancels checks and downloads and discards pending updates. There are no prompts or forced restarts.
 
-**Installation:** Start with a trusted build containing the release public key. On normal quit, Clio replaces a writable installation only after verifying the ZIP signature, app code signature, identifier, version and pinned key. The next launch uses the update. GitHub SHA-256 is an integrity check, not authentication. Update signing is not Apple notarization.
-
-### Maintainers: sign an update
-
-1. On the unlocked signing Mac, review the release source and dependencies. Set the version and build number in `scripts/bundle-app.sh`. Never sign external ZIPs or run unreviewed code with the signing identity.
-2. Run `./scripts/package-update.sh` from the repository root. It builds Release, strips debug symbols, re-signs, checks for local paths, packages the ZIP and verifies its detached signature. If Keychain prompts, verify `clio-sign-update` and `Clio Update Signing`, and allow this operation only.
-3. Only after release approval, attach `build/Clio-vX.Y.Z-macos-arm64.zip` and its `.zip.sig` to the matching stable `vX.Y.Z` release. Do not repack the signed bytes. The script neither tags nor uploads.
-
-`ClioUpdatePublicKey` embeds `scripts/update-public-key.txt` (base64 X9.63 public key; DER ECDSA P-256/SHA-256 signatures). The non-exportable Secure Enclave key has a device-bound reference in the local login Keychain, not synced. **Loss of the Mac or reference breaks updates for existing installs.** Users must manually bootstrap a new trusted build with the replacement public key via an independent trusted channel. The signer never creates or rotates keys.
+Clio downloads `Clio-vX.Y.Z-macos-arm64.zip` over HTTPS from the official stable GitHub release. The ZIP must contain `Clio.app` with a version matching the tag. GitHub’s file size and SHA-256 check download integrity, **not publisher identity**. On normal quit, Clio checks the app identifier, version and macOS code signature, preserving quarantine. It replaces a writable installation only if Gatekeeper accepts the update. If macOS rejects an unnotarized build, the existing version stays installed.
 
 ## Build from Source
 

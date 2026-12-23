@@ -732,7 +732,7 @@ struct SettingsView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("自动更新").font(.system(size: 13, weight: .medium))
-                        Text("后台下载 GitHub 正式版。签名验证通过后，等你退出 Clio 时安装。")
+                        Text("后台下载 GitHub 正式版，校验通过后在退出时安装，下次启动生效。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
