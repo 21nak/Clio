@@ -9,11 +9,16 @@ public final class SettingsWindowController {
     private let onDataChanged: () -> Void
     private var window: NSWindow?
 
-    public init(
+    package var isVisible: Bool { window?.isVisible == true }
+    private let updater: AutomaticUpdater
+
+    package init(
+        updater: AutomaticUpdater,
         settingsStore: SettingsStore,
         storage: any ClipStorageProtocol,
         onDataChanged: @escaping () -> Void
     ) {
+        self.updater = updater
         self.settingsStore = settingsStore
         self.storage = storage
         self.onDataChanged = onDataChanged
@@ -31,7 +36,7 @@ public final class SettingsWindowController {
             storage: storage,
             onDataChanged: onDataChanged
         )
-        let hosting = NSHostingController(rootView: SettingsView(viewModel: vm))
+        let hosting = NSHostingController(rootView: SettingsView(viewModel: vm, updater: updater))
         let win = NSWindow(contentViewController: hosting)
         win.title = "Clio 偏好设置"
         win.titleVisibility = .hidden

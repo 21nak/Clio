@@ -21,6 +21,7 @@ final class DependencyContainer {
     let statusBarController: StatusBarController
 
     private let updater = AutomaticUpdater()
+    var restarting: Bool { updater.restarting }
     private var gcTimer: Timer?
     private var registeredHotKey: HotKeyCombo
     private var activeDeduplicationPolicy: DeduplicationPolicy
@@ -63,6 +64,7 @@ final class DependencyContainer {
 
         let shelf = self.shelfController
         self.settingsWindowController = SettingsWindowController(
+            updater: updater,
             settingsStore: settingsStore,
             storage: storage,
             onDataChanged: { [weak shelf] in
@@ -144,28 +146,40 @@ final class DependencyContainer {
                 }
                 guard self.registeredHotKey != newHotKey else { return }
                 self.registeredHotKey = newHotKey
-                _ = self.hotKeyManager.register(
-                    keyCode: newHotKey.keyCode,
-                    modifiers: newHotKey.carbonModifiers
-                ) { [weak shelf] in
-                    shelf?.toggle()
-                }
+                self.registerHotKey()
             }
         }
     }
 
+    private func registerHotKey() {
+        let combo = settingsStore.current.toggleShelfHotKey
+        hotKeyManager.register(keyCode: combo.keyCode, modifiers: combo.carbonModifiers) { [weak shelfController] in
+            shelfController?.toggle()
+        }
+    }
+
+    private var idleForUpdate: Bool {
+        settingsStore.current.automaticUpdates && !shelfController.isVisible && !settingsWindowController.isVisible
+            && !statusBarController.menuOpen && NSApp.modalWindow == nil && !pasteExecutor.isPasting
+            && monitor.idleForUpdate
+            && CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: UInt32.max)!) >= 10
+    }
+
     func startServices() {
         monitor.start()
-        updater.setEnabled(settingsStore.current.automaticUpdates)
-
-        let shelf = shelfController
-        let initialHotKey = settingsStore.current.toggleShelfHotKey
-        _ = hotKeyManager.register(
-            keyCode: initialHotKey.keyCode,
-            modifiers: initialHotKey.carbonModifiers
-        ) { [weak shelf] in
-            shelf?.toggle()
+        registerHotKey()
+        updater.isIdle = { [weak self] in self?.idleForUpdate == true }
+        updater.launch = { [weak self] in
+            guard let self else { throw CancellationError() }
+            self.hotKeyManager.unregister()
+            do {
+                try await AutomaticUpdater.relaunch(Bundle.main.bundleURL)
+            } catch {
+                self.registerHotKey()
+                throw error
+            }
         }
+        updater.setEnabled(settingsStore.current.automaticUpdates)
 
         let storageRef = self.storage
         let initialDedupPolicy = settingsStore.current.deduplicationPolicy
@@ -186,7 +200,7 @@ final class DependencyContainer {
         gcTimer = nil
         monitor.stop()
         hotKeyManager.unregister()
-        updater.finishOnQuit(enabled: settingsStore.current.automaticUpdates)
+        updater.setEnabled(false)
     }
 
     private func runRetentionGC() {

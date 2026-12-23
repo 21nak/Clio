@@ -41,6 +41,8 @@ public final class PasteExecutor: @unchecked Sendable {
 
     private let storage: any ClipStorageProtocol
     private weak var monitor: PasteboardMonitor?
+    @MainActor private var pendingPastes = 0
+    @MainActor package var isPasting: Bool { pendingPastes > 0 }
     public var pasteDelayMilliseconds: Int
     public var moveToTopOnPaste: Bool
 
@@ -129,7 +131,9 @@ public final class PasteExecutor: @unchecked Sendable {
         }
 
         let delayMs = max(30, min(pasteDelayMilliseconds, 250))
+        pendingPastes += 1
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) {
+            defer { self.pendingPastes -= 1 }
             let activeTarget = NSWorkspace.shared.frontmostApplication ?? targetApplication
             let targetContext = Self.inspectTargetContext(for: activeTarget)
             if Self.shouldSuppressSimulatedPaste(for: targetContext) {

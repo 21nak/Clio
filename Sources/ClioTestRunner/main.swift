@@ -131,9 +131,92 @@ func releaseFixture(prerelease: Bool = false, draft: Bool = false, host: String 
     """.utf8)
 }
 
+@MainActor
+func runUpdateTest(_ body: @escaping @MainActor () async throws -> Void) throws {
+    let task = Task { @MainActor in try await body() }
+    var outcome: Result<Void, Error>?
+    Task { @MainActor in outcome = await task.result }
+    let deadline = Date().addingTimeInterval(10)
+    while outcome == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    guard let outcome else { task.cancel(); throw AssertionError(message: "Update test timed out") }
+    try outcome.get()
+}
+
+@MainActor
+func exerciseSwap(failLaunch: Bool) async throws {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: dir) }
+    let app = dir.appendingPathComponent("Clio.app")
+    let folder = dir.appendingPathComponent("stage")
+    let staged = folder.appendingPathComponent("Clio.app")
+    for (url, version) in [(app, "1.0.0"), (staged, "1.1.0")] {
+        let contents = url.appendingPathComponent("Contents")
+        try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+        let info = ["CFBundleIdentifier": "com.clio.app", "CFBundleShortVersionString": version]
+        try PropertyListEncoder().encode(info).write(to: contents.appendingPathComponent("Info.plist"))
+    }
+    func version(_ url: URL) throws -> String? {
+        let info = try Data(contentsOf: url.appendingPathComponent("Contents/Info.plist"))
+        return try PropertyListDecoder().decode([String: String].self, from: info)["CFBundleShortVersionString"]
+    }
+    do {
+        try await ReleaseUpdate.replace(app: app, folder: folder, current: "1.0.0") {
+            try assertEqual(try version(app), "1.1.0")
+            if failLaunch { throw URLError(.timedOut) }
+        }
+        try assertTrue(!failLaunch)
+    } catch let error as URLError where failLaunch && error.code == .timedOut {}
+    try assertEqual(try version(app), failLaunch ? "1.0.0" : "1.1.0")
+    try assertEqual(try version(staged), failLaunch ? "1.1.0" : "1.0.0")
+}
+
 // MARK: - Test Cases
 
 let tests: [(name: String, body: () throws -> Void)] = [
+    ("Updates: swap keeps old app until successful launch", {
+        try MainActor.assumeIsolated { try runUpdateTest { try await exerciseSwap(failLaunch: false) } }
+    }),
+    ("Updates: failed restart atomically restores previous app", {
+        try MainActor.assumeIsolated { try runUpdateTest { try await exerciseSwap(failLaunch: true) } }
+    }),
+    ("Updates: clipboard activity postpones installation", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let monitor = PasteboardMonitor(storage: db, pasteboard: board)
+        board.clearContents()
+        board.setString("isolated", forType: .string)
+        try assertTrue(!monitor.idleForUpdate)
+        monitor.markInternalChangeCount(board.changeCount)
+        try assertTrue(!monitor.idleForUpdate)
+    }),
+    ("Updates: cache works offline, rechecks bytes and preserves quarantine", {
+        try MainActor.assumeIsolated {
+            try runUpdateTest {
+                let fm = FileManager.default
+                let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                defer { try? fm.removeItem(at: dir) }
+                guard let release = try ReleaseUpdate.parse(releaseFixture(), current: "1.0.0") else {
+                    throw AssertionError(message: "Missing release")
+                }
+                let file = dir.appendingPathComponent(release.url.lastPathComponent)
+                try Data("abc".utf8).write(to: file)
+                let config = URLSessionConfiguration.ephemeral
+                config.protocolClasses = [OfflineProtocol.self]
+                let cached = try await release.download(session: URLSession(configuration: config), to: dir)
+                try assertEqual(cached, file)
+                try assertTrue(try file.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties != nil)
+                try Data("abd".utf8).write(to: file)
+                do {
+                    try await release.validateArchive(file)
+                    throw AssertionError(message: "Accepted modified cache")
+                } catch is URLError {}
+            }
+        }
+    }),
     ("Updates: default on for fresh and legacy settings, opt-out persists", {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
@@ -190,7 +273,7 @@ let tests: [(name: String, body: () throws -> Void)] = [
             let config = URLSessionConfiguration.ephemeral
             config.protocolClasses = [OfflineProtocol.self]
             do {
-                _ = try await ReleaseUpdate.check(current: "1.0.0", session: URLSession(configuration: config))
+                _ = try await ReleaseUpdate.latestRelease(current: "1.0.0", session: URLSession(configuration: config))
             } catch let error as URLError where error.code == .notConnectedToInternet {
                 offline.signal()
             } catch {

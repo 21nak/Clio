@@ -588,6 +588,7 @@ private struct HotKeyRecorderButton: View {
 
 struct SettingsView: View {
     @ObservedObject var viewModel: SettingsViewModel
+    @ObservedObject var updater: AutomaticUpdater
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -732,7 +733,7 @@ struct SettingsView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("自动更新").font(.system(size: 13, weight: .medium))
-                        Text("后台下载 GitHub 正式版，校验通过后在退出时安装，下次启动生效。")
+                        Text("后台下载 GitHub 正式版，空闲时安装并在后台重启。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
@@ -741,6 +742,15 @@ struct SettingsView: View {
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .onChange(of: viewModel.automaticUpdates) { _, _ in viewModel.saveGeneralSettings() }
+                }
+                if viewModel.automaticUpdates {
+                    HStack {
+                        Text(updater.status).font(.system(size: 12)).foregroundStyle(.secondary)
+                        Spacer()
+                        if updater.canOpen {
+                            Button("打开安装包…") { updater.openPackage() }
+                        }
+                    }
                 }
             }
 
