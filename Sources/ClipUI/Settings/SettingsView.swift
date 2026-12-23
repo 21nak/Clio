@@ -16,6 +16,7 @@ final class SettingsViewModel: ObservableObject {
 
     @Published var maxItemCount: Int // 0 = unlimited
     @Published var maxAgeDays: Int   // 0 = forever
+    @Published var automaticUpdates: Bool
     @Published var recordImages: Bool
     @Published var moveToTopOnPaste: Bool
     @Published var pasteDelayMs: Double
@@ -60,6 +61,7 @@ final class SettingsViewModel: ObservableObject {
         let s = settingsStore.current
         self.maxItemCount = s.retentionPolicy.maxItemCount ?? 0
         self.maxAgeDays = s.retentionPolicy.maxAgeDays ?? 0
+        self.automaticUpdates = s.automaticUpdates
         self.recordImages = s.recordImages
         self.moveToTopOnPaste = s.moveToTopOnPaste
         self.pasteDelayMs = Double(s.pasteDelayMilliseconds)
@@ -82,11 +84,13 @@ final class SettingsViewModel: ObservableObject {
     func saveGeneralSettings() {
         let count: Int? = maxItemCount == 0 ? nil : maxItemCount
         let days: Int? = maxAgeDays == 0 ? nil : maxAgeDays
+        let updates = automaticUpdates
         let images = recordImages
         let moveTop = moveToTopOnPaste
         let delay = Int(pasteDelayMs.rounded())
         settingsStore.update { s in
             s.retentionPolicy = RetentionPolicy(maxItemCount: count, maxAgeDays: days)
+            s.automaticUpdates = updates
             s.recordImages = images
             s.moveToTopOnPaste = moveTop
             s.pasteDelayMilliseconds = delay
@@ -722,6 +726,21 @@ struct SettingsView: View {
                     Text(msg)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
+                }
+
+                Divider().opacity(0.4)
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("自动更新").font(.system(size: 13, weight: .medium))
+                        Text("后台下载 GitHub 正式版。签名验证通过后，等你退出 Clio 时安装。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("自动更新", isOn: $viewModel.automaticUpdates)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .onChange(of: viewModel.automaticUpdates) { _, _ in viewModel.saveGeneralSettings() }
                 }
             }
 

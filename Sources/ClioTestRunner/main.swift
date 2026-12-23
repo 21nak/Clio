@@ -5,6 +5,7 @@ import ClipEnrichment
 import ClipStorage
 import ClipUI
 import CoreGraphics
+import CryptoKit
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -110,9 +111,117 @@ func captureImage(_ db: DatabaseManager, write: (NSPasteboard) -> Void) throws -
     return item
 }
 
+final class OfflineProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet)) }
+    override func stopLoading() {}
+}
+
+final class InvalidSignatureProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: url.pathExtension == "sig" ? Data(repeating: 0, count: 64) : Data("abc".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+func releaseFixture(prerelease: Bool = false, draft: Bool = false, host: String = "github.com") -> Data {
+    #if arch(arm64)
+    let arch = "arm64"
+    #else
+    let arch = "x86_64"
+    #endif
+    let name = "Clio-v1.10.0-macos-\(arch).zip"
+    return Data("""
+    {"tag_name":"v1.10.0","draft":\(draft),"prerelease":\(prerelease),"assets":[{
+      "name":"\(name)","size":3,"digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "browser_download_url":"https://\(host)/21nak/Clio/releases/download/v1.10.0/\(name)"}]}
+    """.utf8)
+}
+
 // MARK: - Test Cases
 
 let tests: [(name: String, body: () throws -> Void)] = [
+    ("Updates: default on for fresh and legacy settings, opt-out persists", {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = dir.appendingPathComponent("settings").path
+        let defaults = UserDefaults(suiteName: suite)!
+        try assertTrue(SettingsStore(defaults: defaults).current.automaticUpdates)
+        let legacy = try JSONDecoder().decode(ClioSettings.self, from: Data("{}".utf8))
+        try assertTrue(legacy.automaticUpdates)
+        SettingsStore(defaults: defaults).update { $0.automaticUpdates = false }
+        try assertTrue(!SettingsStore(defaults: UserDefaults(suiteName: suite)!).current.automaticUpdates)
+    }),
+    ("Updates: matching SHA-256 cannot substitute for a trusted signature", {
+        let rejected = DispatchSemaphore(value: 0)
+        Task.detached {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [InvalidSignatureProtocol.self]
+            let session = URLSession(configuration: config)
+            do {
+                guard let release = try ReleaseUpdate.parse(releaseFixture(), current: "1.0.0") else { return }
+                let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+                for anchor in [nil, key] {
+                    do {
+                        _ = try await release.fetch(session: session, publicKey: anchor)
+                        return
+                    } catch let error as URLError where error.code == (anchor == nil ? .userAuthenticationRequired : .noPermissionsToReadFile) {}
+                }
+                rejected.signal()
+            } catch { print("Unexpected verification error: \(error)") }
+        }
+        try assertEqual(rejected.wait(timeout: .now() + 5), .success)
+    }),
+    ("Updates: numeric comparison and matching official ZIP integrity", {
+        guard let update = try ReleaseUpdate.parse(releaseFixture(), current: "1.9.9") else {
+            throw AssertionError(message: "Expected update")
+        }
+        try assertEqual(update.version, "1.10.0")
+        try update.verify(Data("abc".utf8))
+        for invalid in ["abc!", "abd"] {
+            do {
+                try update.verify(Data(invalid.utf8))
+                throw AssertionError(message: "Accepted damaged download")
+            } catch is URLError {}
+        }
+        do {
+            _ = try ReleaseUpdate.parse(releaseFixture(host: "example.org"), current: "1.0.0")
+            throw AssertionError(message: "Accepted unofficial download")
+        } catch is URLError {}
+    }),
+    ("Updates: current and newer installs never downgrade", {
+        for current in ["1.10.0", "2.0.0"] {
+            try assertTrue(try ReleaseUpdate.parse(releaseFixture(), current: current) == nil)
+        }
+    }),
+    ("Updates: skip drafts and prereleases", {
+        for data in [releaseFixture(draft: true), releaseFixture(prerelease: true)] {
+            try assertTrue(try ReleaseUpdate.parse(data, current: "1.0.0") == nil)
+        }
+    }),
+    ("Updates: offline is not reported as up to date", {
+        let offline = DispatchSemaphore(value: 0)
+        Task.detached {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [OfflineProtocol.self]
+            do {
+                _ = try await ReleaseUpdate.check(current: "1.0.0", session: URLSession(configuration: config))
+            } catch let error as URLError where error.code == .notConnectedToInternet {
+                offline.signal()
+            } catch {
+                print("Unexpected offline error: \(error)")
+            }
+        }
+        try assertEqual(offline.wait(timeout: .now() + 5), .success)
+    }),
     ("PrivacyGuard: concealed, transient, 1Password, internal & blacklist", {
         let g = PrivacyGuard(ignoredBundleIDs: ["com.1password.1password", "com.apple.Passwords"])
         try assertTrue(g.shouldIgnore(pasteboardTypes: ["public.utf8-plain-text", "org.nspasteboard.ConcealedType"], sourceBundleID: "com.apple.Safari"))

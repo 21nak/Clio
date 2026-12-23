@@ -58,12 +58,11 @@
 
 ## Download & Install (macOS 14.0+, Apple Silicon)
 
-Download the latest `.dmg` or `.zip` from **[GitHub Releases](https://github.com/21nak/Clio/releases/latest)**, drag **Clio.app** into `/Applications`, and run once in Terminal to remove the macOS quarantine flag for self-signed builds:
+Download the latest `.dmg` or `.zip` from **[GitHub Releases](https://github.com/21nak/Clio/releases/latest)**, drag **Clio.app** into `/Applications`.
 
-```bash
-xattr -cr /Applications/Clio.app
-open /Applications/Clio.app
-```
+Clio 1.2.0 and earlier need one manual upgrade. **Settings → General → 自动更新** defaults to on. Clio checks official GitHub stable releases at launch and every 24 hours without sending clipboard data. It downloads newer ZIPs in the background. Turning this off cancels checks and downloads and discards pending updates. There are no prompts or forced restarts.
+
+**Installation requires a trust anchor.** Current builds lack a pinned release key and will discard untrusted downloads. A trusted bootstrap build must embed the publisher’s base64 Ed25519 public key in `ClioUpdatePublicKey` (Info.plist). Publish `Clio-vX.Y.Z-macos-arm64.zip` containing a signed `Clio.app` matching the tag and a sibling `.zip.sig` (64 raw Ed25519 signature bytes over the exact ZIP). GitHub SHA-256 alone is not authentication. A verified update replaces the writable app on normal quit and takes effect on next launch.
 
 ## Build from Source
 
@@ -85,8 +84,6 @@ open /Applications/Clio.app
 
 To enable automatic `⌘V` direct pasting into other apps, grant **Clio** permission in:
 **System Settings → Privacy & Security → Accessibility**.
-
-*(For downloaded unsigned/self-signed builds, remove the quarantine attribute once with `xattr -cr /Applications/Clio.app`.)*
 
 ## Acknowledgments
 
