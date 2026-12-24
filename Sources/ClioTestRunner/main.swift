@@ -7,6 +7,7 @@ import ClipUI
 import CoreGraphics
 import Foundation
 import ImageIO
+import SQLite3
 import UniformTypeIdentifiers
 
 // MARK: - Minimal Zero-Macro Test Harness (CLT-safe)
@@ -455,6 +456,104 @@ let tests: [(name: String, body: () throws -> Void)] = [
 
         try db.deletePinboard(id: board.id)
         try assertEqual(try db.fetchPinboards().count, 0)
+    }),
+
+    ("ClipStorage: allocated files, shared hashes, inline and orphan data", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func blob(_ byte: UInt8) -> Data { Data(repeating: byte, count: 70_001) }
+        func bytes(_ url: URL) throws -> Int64 {
+            var info = stat()
+            try assertEqual(lstat(url.path, &info), 0)
+            return info.st_blocks * 512
+        }
+        func size(_ byte: UInt8) throws -> Int64 {
+            try bytes(db.blobStore.blobURL(for: BlobStore.sha256Hex(for: blob(byte))))
+        }
+        for i in 1...2 {
+            _ = try db.upsertClip(NewClipPayload(
+                contentHash: "sample-\(i)", contentType: .text, title: "Sample", plainText: "sample \(i)",
+                representations: [
+                    .init(uti: "public.png", data: blob(1)),
+                    .init(uti: "public.utf8-plain-text", data: blob(2)),
+                    .init(uti: "public.rtf", data: blob(3)),
+                    .init(uti: "public.html", data: blob(4)),
+                    .init(uti: "public.jpeg", data: blob(4)),
+                    .init(uti: "public.url", data: Data(repeating: 6, count: 65536))
+                ]
+            ))
+        }
+        _ = try db.blobStore.writeBlob(blob(5))
+        let thumb = try db.saveThumbnailData(blob(6), filename: "thumb.jpg")
+        let stats = try db.storageStats()
+        try assertEqual(stats.itemCount, 2)
+        try assertEqual(stats.imageBytes, try size(1))
+        try assertEqual(stats.textBytes, try size(2))
+        try assertEqual(stats.richTextBytes, try size(3))
+        try assertEqual(stats.otherBytes, try size(4) + size(5))
+        try assertEqual(stats.mainBytes, try bytes(db.databaseURL))
+        try assertEqual(stats.logBytes, try bytes(dir.appendingPathComponent("clio.sqlite-wal"))
+            + bytes(dir.appendingPathComponent("clio.sqlite-shm")))
+        try assertEqual(stats.thumbnailsBytes, try bytes(db.thumbnailURL(for: thumb)))
+    }),
+
+    ("ClipStorage: v5 fresh and upgraded FTS, NULL transitions and unchanged dedup keys", {
+        for upgrade in [false, true] {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            do {
+                let db = try DatabaseManager(baseDirectory: dir)
+                _ = try db.upsertClip(NewClipPayload(contentHash: "old", contentType: .text,
+                    title: "BeforeTitle", plainText: "BeforeBody", representations: []))
+            }
+            var sql: OpaquePointer?
+            try assertEqual(sqlite3_open(dir.appendingPathComponent("clio.sqlite").path, &sql), SQLITE_OK)
+            defer { sqlite3_close(sql) }
+            func execute(_ statement: String) throws {
+                let code = sqlite3_exec(sql, statement, nil, nil, nil)
+                try assertEqual(code, SQLITE_OK, String(cString: sqlite3_errmsg(sql)))
+            }
+            if upgrade {
+                try execute("""
+                    DELETE FROM grdb_migrations WHERE identifier='v5_filter_fts_updates';
+                    DROP TRIGGER clip_items_au;
+                    CREATE TRIGGER clip_items_au AFTER UPDATE ON clip_items BEGIN SELECT RAISE(ABORT, 'old trigger'); END;
+                    """)
+            }
+            let db = try DatabaseManager(baseDirectory: dir)
+            let item = try db.searchClips(query: "BeforeBody").first!
+            try execute("""
+                CREATE TRIGGER reject_redundant BEFORE UPDATE OF dedup_key ON clip_items
+                WHEN old.dedup_key IS new.dedup_key BEGIN SELECT RAISE(ABORT, 'redundant key'); END;
+                UPDATE clip_items SET dedup_key=NULL;
+                """)
+            try db.rebuildDedupKeys(policy: .default)
+            try db.rebuildDedupKeys(policy: .default)
+            try execute("DROP TRIGGER reject_redundant")
+            // ASCII-only fixture: the supplementary pinyin key is empty on this test connection.
+            try assertEqual(sqlite3_create_function(sql, "clio_pinyin", 4, SQLITE_UTF8, nil, { ctx, _, _ in
+                sqlite3_result_zeroblob(ctx, 0)
+            }, nil, nil), SQLITE_OK)
+            let before = sqlite3_total_changes(sql)
+            try execute("UPDATE clip_items SET source_app_name=NULL, title=title, last_copied_at=42")
+            try assertEqual(sqlite3_total_changes(sql) - before, 1)
+            try execute("UPDATE clip_items SET source_app_name='OriginApp', ocr_text='OpticalText'")
+            for word in ["OriginApp", "OpticalText"] {
+                try assertEqual(try db.searchClips(query: word).count, 1)
+            }
+            try execute("UPDATE clip_items SET source_app_name=NULL, ocr_text=NULL")
+            try db.updatePlainText(itemID: item.id, newText: "ReplacedBody")
+            try db.updateCustomTitle(itemID: item.id, customTitle: "AfterTitle")
+            for word in ["OriginApp", "OpticalText", "BeforeBody", "BeforeTitle"] {
+                try assertEqual(try db.searchClips(query: word).count, 0)
+            }
+            for word in ["ReplacedBody", "AfterTitle"] {
+                try assertEqual(try db.searchClips(query: word).count, 1)
+            }
+            try db.deleteItem(id: item.id)
+            try assertEqual(try db.searchClips(query: "ReplacedBody").count, 0)
+            try execute("INSERT INTO clip_items_fts(clip_items_fts, rank) VALUES('integrity-check', 1)")
+        }
     }),
 
     ("ClipStorage: FTS5 Chinese/English/OCR search + scoped filter + edit sync", {
