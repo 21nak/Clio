@@ -60,11 +60,11 @@
 
 Download the latest `.dmg` or `.zip` from **[GitHub Releases](https://github.com/21nak/Clio/releases/latest)**, drag **Clio.app** into `/Applications`.
 
-**Upgrading from 1.3.0 or earlier:** Install 1.4.0 manually first. Earlier versions lack the manual package button. This build is not notarized and macOS may block it.
+**Upgrading from 1.4.1 or earlier:** Install 1.4.2 manually once (first launch of a locally signed build may require one-time macOS approval). After that, in-app automatic updates replace and restart Clio without adding quarantine or repeating Gatekeeper prompts.
 
-**Preferences → General → 自动更新** defaults to on. Clio checks stable GitHub releases at launch and every 24 hours without sending clipboard data. Turning it off cancels checks, downloads and pending installs. Clio waits while the shelf, settings or menu are open, a copy or paste is active, or input occurred within 10 seconds. When macOS permits installation, Clio restarts in the background without requesting focus. It attempts to restore the old version if launch fails or times out.
+**Preferences → General → 自动更新** defaults to on. Clio checks stable GitHub releases at launch and every 24 hours without sending clipboard data. Turning it off cancels checks, downloads and pending installs. Clio waits while the shelf, settings or menu are open, a copy or paste is active, or input occurred within 10 seconds, then verifies HTTPS origin, SHA-256 digest, bundle version and strict code signature validity before atomically replacing and restarting in the background without requesting focus. It automatically restores the old version if launch fails or times out.
 
-If macOS declines, Clio keeps the current app and cached ZIP without a pop-up. Click **打开安装包…** in General to verify and open the ZIP, quit the old app, then drag the extracted app into Applications. Missing or damaged cache files require another download. Official GitHub releases must include `Clio-vX.Y.Z-macos-arm64.zip` with a matching `Clio.app`. Size and SHA-256 check integrity, not publisher identity. Downloads retain quarantine and automatic installation requires macOS code signature and Gatekeeper checks.
+If the installation folder is not writable or replacement fails, Clio keeps the current app and cached ZIP without a pop-up. Click **打开安装包…** in General to open the verified archive and drag the extracted app into Applications.
 
 ## Build from Source
 

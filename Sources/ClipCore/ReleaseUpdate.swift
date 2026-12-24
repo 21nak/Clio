@@ -1,4 +1,3 @@
-import CoreServices
 import Security
 import CryptoKit
 import Foundation
@@ -81,7 +80,6 @@ package struct ReleaseUpdate: Sendable {
         try Task.checkCancellation()
         try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
         try archive.write(to: zip, options: .atomic)
-        try quarantine(zip)
         // Retain only the newest archive managed by this updater.
         for old in try FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: [.isRegularFileKey])
             where old != zip && old.lastPathComponent.hasPrefix("Clio-") && old.pathExtension == "zip" {
@@ -104,7 +102,6 @@ package struct ReleaseUpdate: Sendable {
 
     package func validateArchive(_ file: URL) async throws {
         _ = try validatedBytes(file)
-        try quarantine(file)
     }
 
     // Archive Utility may move the archive after opening. Keep the verified cache intact.
@@ -114,16 +111,7 @@ package struct ReleaseUpdate: Sendable {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let copy = folder.appendingPathComponent(url.lastPathComponent)
         try bytes.write(to: copy, options: .withoutOverwriting)
-        try quarantine(copy)
         return copy
-    }
-
-    private func quarantine(_ file: URL) throws {
-        var file = file
-        var values = URLResourceValues()
-        values.quarantineProperties = [kLSQuarantineTypeKey as String: kLSQuarantineTypeWebDownload as String,
-                                       kLSQuarantineDataURLKey as String: url]
-        try file.setResourceValues(values)
     }
 
     private func validateDownload(_ response: URLResponse) throws {
@@ -134,10 +122,10 @@ package struct ReleaseUpdate: Sendable {
         }
     }
 
-    enum InstallError: Error { case rejected, invalid, rollbackFailed }
+    package enum InstallError: Error { case invalid, rollbackFailed }
 
-    // Keep system assessment off the UI thread. A matching GitHub digest is not publisher authentication.
-    func prepare(zip: URL, app: URL) async throws -> URL {
+    // Unpack and verify bundle identity, version, and strict code signature integrity without self-quarantining.
+    package func prepare(zip: URL, app: URL) async throws -> URL {
         let fm = FileManager.default
         guard app.pathExtension == "app", try app.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
               Bundle(url: app)?.bundleIdentifier == "com.clio.app" else { throw CocoaError(.fileWriteNoPermission) }
@@ -146,7 +134,6 @@ package struct ReleaseUpdate: Sendable {
         defer { if !prepared { try? fm.removeItem(at: folder) } }
         let archive = folder.appendingPathComponent("update.zip")
         try validatedBytes(zip).write(to: archive)
-        try quarantine(archive)
         try Task.checkCancellation()
         let unpack = Process()
         unpack.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
@@ -164,15 +151,6 @@ package struct ReleaseUpdate: Sendable {
               SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess else {
             throw InstallError.invalid
         }
-        try quarantine(candidate)
-        try Task.checkCancellation()
-        // A valid code signature alone does not mean Gatekeeper will allow the next launch.
-        let assessment = Process()
-        assessment.executableURL = URL(fileURLWithPath: "/usr/sbin/spctl")
-        assessment.arguments = ["--assess", "--type", "execute", candidate.path]
-        try assessment.run()
-        assessment.waitUntilExit()
-        guard assessment.terminationStatus == 0 else { throw InstallError.rejected }
         try Task.checkCancellation()
         prepared = true
         return folder

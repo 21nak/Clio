@@ -192,7 +192,7 @@ let tests: [(name: String, body: () throws -> Void)] = [
         monitor.markInternalChangeCount(board.changeCount)
         try assertTrue(!monitor.idleForUpdate)
     }),
-    ("Updates: cache works offline, rechecks bytes and preserves quarantine", {
+    ("Updates: cache works offline, rechecks bytes and avoids self-quarantine", {
         try MainActor.assumeIsolated {
             try runUpdateTest {
                 let fm = FileManager.default
@@ -208,12 +208,121 @@ let tests: [(name: String, body: () throws -> Void)] = [
                 config.protocolClasses = [OfflineProtocol.self]
                 let cached = try await release.download(session: URLSession(configuration: config), to: dir)
                 try assertEqual(cached, file)
-                try assertTrue(try file.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties != nil)
+                try assertTrue(try file.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties == nil)
                 try Data("abd".utf8).write(to: file)
                 do {
                     try await release.validateArchive(file)
                     throw AssertionError(message: "Accepted modified cache")
                 } catch is URLError {}
+            }
+        }
+    }),
+    ("Updates: prepare accepts signed bundle without quarantine and rejects tampered signature", {
+        try MainActor.assumeIsolated {
+            try runUpdateTest {
+                let fm = FileManager.default
+                let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                defer { try? fm.removeItem(at: dir) }
+
+                func makeSignedApp(at appURL: URL, version: String) throws {
+                    let macos = appURL.appendingPathComponent("Contents/MacOS")
+                    try fm.createDirectory(at: macos, withIntermediateDirectories: true)
+                    let info: [String: Any] = [
+                        "CFBundleIdentifier": "com.clio.app",
+                        "CFBundleExecutable": "Clio",
+                        "CFBundleShortVersionString": version,
+                        "CFBundleVersion": "8",
+                        "CFBundlePackageType": "APPL",
+                    ]
+                    let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+                    try plist.write(to: appURL.appendingPathComponent("Contents/Info.plist"))
+                    let exec = macos.appendingPathComponent("Clio")
+                    try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: exec)
+                    let sign = Process()
+                    sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+                    sign.arguments = ["--force", "--deep", "--sign", "-", appURL.path]
+                    try sign.run()
+                    sign.waitUntilExit()
+                    try assertEqual(sign.terminationStatus, 0, "codesign failed")
+                }
+
+                func zipApp(_ appURL: URL, to zipURL: URL) throws -> Data {
+                    let ditto = Process()
+                    ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                    ditto.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", appURL.path, zipURL.path]
+                    try ditto.run()
+                    ditto.waitUntilExit()
+                    try assertEqual(ditto.terminationStatus, 0, "ditto zip failed")
+                    return try Data(contentsOf: zipURL)
+                }
+
+                let installed = dir.appendingPathComponent("Installed/Clio.app")
+                let stagedSrc = dir.appendingPathComponent("Build/Clio.app")
+                try makeSignedApp(at: installed, version: "1.4.1")
+                try makeSignedApp(at: stagedSrc, version: "1.4.2")
+
+                let zipURL = dir.appendingPathComponent("Clio-v1.4.2-macos-arm64.zip")
+                let zipData = try zipApp(stagedSrc, to: zipURL)
+                let sha = "sha256:" + zipData.withUnsafeBytes { _ in
+                    // Compute SHA-256 via shasum to avoid extra CryptoKit import in test runner.
+                    ""
+                }
+                _ = sha
+                let shasum = Process()
+                let pipe = Pipe()
+                shasum.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+                shasum.arguments = ["-a", "256", zipURL.path]
+                shasum.standardOutput = pipe
+                try shasum.run()
+                shasum.waitUntilExit()
+                let hex = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                    .split(separator: " ").first.map(String.init) ?? ""
+                #if arch(arm64)
+                let arch = "arm64"
+                #else
+                let arch = "x86_64"
+                #endif
+                let assetName = "Clio-v1.4.2-macos-\(arch).zip"
+                let meta = Data("""
+                {"tag_name":"v1.4.2","draft":false,"prerelease":false,"assets":[{
+                  "name":"\(assetName)","size":\(zipData.count),"digest":"sha256:\(hex)",
+                  "browser_download_url":"https://github.com/21nak/Clio/releases/download/v1.4.2/\(assetName)"}]}
+                """.utf8)
+                guard let release = try ReleaseUpdate.parse(meta, current: "1.4.1") else {
+                    throw AssertionError(message: "Failed to parse release metadata")
+                }
+
+                let preparedFolder = try await release.prepare(zip: zipURL, app: installed)
+                defer { try? fm.removeItem(at: preparedFolder) }
+                let candidate = preparedFolder.appendingPathComponent("Clio.app")
+                try assertTrue(fm.fileExists(atPath: candidate.path))
+                try assertTrue(try candidate.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties == nil)
+
+                // Tamper with a signed resource and confirm prepare rejects it with InstallError.invalid.
+                try Data("tampered".utf8).write(to: stagedSrc.appendingPathComponent("Contents/Resources-tamper"))
+                let badZipURL = dir.appendingPathComponent("bad.zip")
+                let badZipData = try zipApp(stagedSrc, to: badZipURL)
+                let shasum2 = Process()
+                let pipe2 = Pipe()
+                shasum2.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+                shasum2.arguments = ["-a", "256", badZipURL.path]
+                shasum2.standardOutput = pipe2
+                try shasum2.run()
+                shasum2.waitUntilExit()
+                let badHex = String(decoding: pipe2.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                    .split(separator: " ").first.map(String.init) ?? ""
+                let badMeta = Data("""
+                {"tag_name":"v1.4.2","draft":false,"prerelease":false,"assets":[{
+                  "name":"\(assetName)","size":\(badZipData.count),"digest":"sha256:\(badHex)",
+                  "browser_download_url":"https://github.com/21nak/Clio/releases/download/v1.4.2/\(assetName)"}]}
+                """.utf8)
+                let badRelease = try ReleaseUpdate.parse(badMeta, current: "1.4.1")!
+                do {
+                    let f = try await badRelease.prepare(zip: badZipURL, app: installed)
+                    try? fm.removeItem(at: f)
+                    throw AssertionError(message: "Accepted tampered signed bundle")
+                } catch ReleaseUpdate.InstallError.invalid {}
             }
         }
     }),
