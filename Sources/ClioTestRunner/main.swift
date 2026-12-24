@@ -338,6 +338,17 @@ let tests: [(name: String, body: () throws -> Void)] = [
         SettingsStore(defaults: defaults).update { $0.automaticUpdates = false }
         try assertTrue(!SettingsStore(defaults: UserDefaults(suiteName: suite)!).current.automaticUpdates)
     }),
+    ("Updates: checksum parser extracts exact asset SHA-256", {
+        let sums = Data("""
+        6695d74765fdcf73edbff1d437091deece6dc8cba130d0ef4141725eb14fc4ad  Clio-v1.4.2-macos-arm64.dmg
+        c66c67f9e67aef1d94b93b325103620f5776366638b0558745d5e5549c3106ac  Clio-v1.4.2-macos-arm64.zip
+        """.utf8)
+        try assertEqual(ReleaseUpdate.parseChecksum(sums, assetName: "Clio-v1.4.2-macos-arm64.zip"),
+                        "c66c67f9e67aef1d94b93b325103620f5776366638b0558745d5e5549c3106ac")
+        try assertTrue(ReleaseUpdate.parseChecksum(sums, assetName: "Clio-v9.9.9-macos-arm64.zip") == nil)
+        try assertTrue(ReleaseUpdate.parseChecksum(Data("nothex  Clio-v1.4.2-macos-arm64.zip\n".utf8),
+                                                   assetName: "Clio-v1.4.2-macos-arm64.zip") == nil)
+    }),
     ("Updates: reject missing digest and unexpected release paths", {
         let fixture = String(decoding: releaseFixture(), as: UTF8.self)
         for changed in [fixture.replacingOccurrences(of: "sha256:", with: ""),
