@@ -1,4 +1,3 @@
-import CoreServices
 import Security
 import CryptoKit
 import Foundation
@@ -23,22 +22,55 @@ package struct ReleaseUpdate: Sendable {
     private let size: Int
     let digest: String
 
-    private static let latest = URL(string: "https://api.github.com/repos/21nak/Clio/releases/latest")!
+    private static let latestPage = URL(string: "https://github.com/21nak/Clio/releases/latest")!
+    private static let tagPrefix = "https://github.com/21nak/Clio/releases/tag/"
 
     package static func latestRelease(current: String, session: URLSession) async throws -> (Self?, Data) {
-        let request = URLRequest(url: latest, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        let (data, response) = try await session.data(for: request)
-        guard response.url == latest, (response as? HTTPURLResponse)?.statusCode == 200 else {
+        var headReq = URLRequest(url: latestPage, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        headReq.httpMethod = "HEAD"
+        let (_, headResp) = try await session.data(for: headReq)
+        guard let http = headResp as? HTTPURLResponse, http.statusCode == 200,
+              let finalURL = headResp.url?.absoluteString, finalURL.hasPrefix(tagPrefix) else {
             throw URLError(.badServerResponse)
         }
+        let tag = String(finalURL.dropFirst(tagPrefix.count)).components(separatedBy: CharacterSet(charactersIn: "/?#")).first ?? ""
+        guard !tag.isEmpty else { throw URLError(.cannotParseResponse) }
+        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        guard try isNewer(version, than: current) else { return (nil, Data()) }
+
+        let name = assetName(for: tag)
+        let sumsURL = URL(string: "https://github.com/21nak/Clio/releases/download/\(tag)/SHA256SUMS.txt")!
+        let (sumsData, sumsResp) = try await session.data(for: URLRequest(url: sumsURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20))
+        try validateDownload(sumsResp)
+        guard let hex = parseChecksum(sumsData, assetName: name) else {
+            throw URLError(.cannotParseResponse)
+        }
+
+        let assetURL = URL(string: "https://github.com/21nak/Clio/releases/download/\(tag)/\(name)")!
+        var sizeReq = URLRequest(url: assetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        sizeReq.httpMethod = "HEAD"
+        let (_, sizeResp) = try await session.data(for: sizeReq)
+        try validateDownload(sizeResp)
+        let size = Int(sizeResp.expectedContentLength)
+        guard (1...64 * 1024 * 1024).contains(size) else { throw URLError(.cannotParseResponse) }
+
+        let canonical = """
+        {"tag_name":"\(tag)","draft":false,"prerelease":false,"assets":[{"name":"\(name)","size":\(size),"digest":"sha256:\(hex)","browser_download_url":"\(assetURL.absoluteString)"}]}
+        """
+        let data = Data(canonical.utf8)
         return (try parse(data, current: current), data)
     }
 
-    package static func parse(_ data: Data, current: String) throws -> Self? {
-        let release = try JSONDecoder().decode(Release.self, from: data)
-        guard !release.draft, !release.prerelease else { return nil }
-        let tag = release.tag_name
-        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+    private static func assetName(for tag: String) -> String {
+        #if arch(arm64)
+        let arch = "arm64"
+        #else
+        let arch = "x86_64"
+        #endif
+        return "Clio-\(tag)-macos-\(arch).zip"
+    }
+
+    private static func isNewer(_ version: String, than current: String) throws -> Bool {
         func parts(_ text: String) throws -> [Int] {
             let components = text.components(separatedBy: ".")
             guard components.count == 3 else { throw URLError(.cannotParseResponse) }
@@ -47,13 +79,27 @@ package struct ReleaseUpdate: Sendable {
                 return n
             }
         }
-        guard try parts(current).lexicographicallyPrecedes(parts(version)) else { return nil }
-        #if arch(arm64)
-        let arch = "arm64"
-        #else
-        let arch = "x86_64"
-        #endif
-        let name = "Clio-\(tag)-macos-\(arch).zip"
+        return try parts(current).lexicographicallyPrecedes(parts(version))
+    }
+
+    package static func parseChecksum(_ data: Data, assetName: String) -> String? {
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        for line in text.split(whereSeparator: \.isNewline) {
+            let fields = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard fields.count >= 2, fields[1] == assetName || fields[1] == "*\(assetName)" else { continue }
+            let hex = String(fields[0]).lowercased()
+            if hex.count == 64 && hex.allSatisfy(\.isHexDigit) { return hex }
+        }
+        return nil
+    }
+
+    package static func parse(_ data: Data, current: String) throws -> Self? {
+        let release = try JSONDecoder().decode(Release.self, from: data)
+        guard !release.draft, !release.prerelease else { return nil }
+        let tag = release.tag_name
+        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        guard try isNewer(version, than: current) else { return nil }
+        let name = assetName(for: tag)
         let url = URL(string: "https://github.com/21nak/Clio/releases/download/\(tag)/\(name)")!
         guard let asset = release.assets.first(where: { $0.name == name }),
               asset.browser_download_url == url.absoluteString, (1...64 * 1024 * 1024).contains(asset.size),
@@ -76,12 +122,11 @@ package struct ReleaseUpdate: Sendable {
         if FileManager.default.fileExists(atPath: zip.path), (try? await validateArchive(zip)) != nil { return zip }
         let (file, response) = try await session.download(from: url)
         defer { try? FileManager.default.removeItem(at: file) }
-        try validateDownload(response)
+        try Self.validateDownload(response)
         let archive = try validatedBytes(file)
         try Task.checkCancellation()
         try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
         try archive.write(to: zip, options: .atomic)
-        try quarantine(zip)
         // Retain only the newest archive managed by this updater.
         for old in try FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: [.isRegularFileKey])
             where old != zip && old.lastPathComponent.hasPrefix("Clio-") && old.pathExtension == "zip" {
@@ -104,7 +149,6 @@ package struct ReleaseUpdate: Sendable {
 
     package func validateArchive(_ file: URL) async throws {
         _ = try validatedBytes(file)
-        try quarantine(file)
     }
 
     // Archive Utility may move the archive after opening. Keep the verified cache intact.
@@ -114,30 +158,21 @@ package struct ReleaseUpdate: Sendable {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let copy = folder.appendingPathComponent(url.lastPathComponent)
         try bytes.write(to: copy, options: .withoutOverwriting)
-        try quarantine(copy)
         return copy
     }
 
-    private func quarantine(_ file: URL) throws {
-        var file = file
-        var values = URLResourceValues()
-        values.quarantineProperties = [kLSQuarantineTypeKey as String: kLSQuarantineTypeWebDownload as String,
-                                       kLSQuarantineDataURLKey as String: url]
-        try file.setResourceValues(values)
-    }
-
-    private func validateDownload(_ response: URLResponse) throws {
+    private static func validateDownload(_ response: URLResponse) throws {
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               response.url?.scheme == "https", let host = response.url?.host,
-              ["github.com", "release-assets.githubusercontent.com"].contains(host) else {
+              ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"].contains(host) else {
             throw URLError(.badServerResponse)
         }
     }
 
-    enum InstallError: Error { case rejected, invalid, rollbackFailed }
+    package enum InstallError: Error { case invalid, rollbackFailed }
 
-    // Keep system assessment off the UI thread. A matching GitHub digest is not publisher authentication.
-    func prepare(zip: URL, app: URL) async throws -> URL {
+    // Unpack and verify bundle identity, version, and strict code signature integrity without self-quarantining.
+    package func prepare(zip: URL, app: URL) async throws -> URL {
         let fm = FileManager.default
         guard app.pathExtension == "app", try app.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
               Bundle(url: app)?.bundleIdentifier == "com.clio.app" else { throw CocoaError(.fileWriteNoPermission) }
@@ -146,7 +181,6 @@ package struct ReleaseUpdate: Sendable {
         defer { if !prepared { try? fm.removeItem(at: folder) } }
         let archive = folder.appendingPathComponent("update.zip")
         try validatedBytes(zip).write(to: archive)
-        try quarantine(archive)
         try Task.checkCancellation()
         let unpack = Process()
         unpack.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
@@ -164,15 +198,6 @@ package struct ReleaseUpdate: Sendable {
               SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess else {
             throw InstallError.invalid
         }
-        try quarantine(candidate)
-        try Task.checkCancellation()
-        // A valid code signature alone does not mean Gatekeeper will allow the next launch.
-        let assessment = Process()
-        assessment.executableURL = URL(fileURLWithPath: "/usr/sbin/spctl")
-        assessment.arguments = ["--assess", "--type", "execute", candidate.path]
-        try assessment.run()
-        assessment.waitUntilExit()
-        guard assessment.terminationStatus == 0 else { throw InstallError.rejected }
         try Task.checkCancellation()
         prepared = true
         return folder

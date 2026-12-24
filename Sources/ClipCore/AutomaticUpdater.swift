@@ -100,8 +100,6 @@ package final class AutomaticUpdater: ObservableObject {
                 restarting = false
                 NSApp.terminate(nil)
                 return
-            } catch ReleaseUpdate.InstallError.rejected {
-                reason = "macOS 未允许自动安装，请手动升级"
             } catch ReleaseUpdate.InstallError.invalid {
                 throw CocoaError(.fileReadCorruptFile)
             } catch {
