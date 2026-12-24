@@ -16,6 +16,7 @@ final class SettingsViewModel: ObservableObject {
 
     @Published var maxItemCount: Int // 0 = unlimited
     @Published var maxAgeDays: Int   // 0 = forever
+    @Published var maxStorageMB: Int // 0 = unlimited
     @Published var automaticUpdates: Bool
     @Published var recordImages: Bool
     @Published var moveToTopOnPaste: Bool
@@ -63,6 +64,7 @@ final class SettingsViewModel: ObservableObject {
         let s = settingsStore.current
         self.maxItemCount = s.retentionPolicy.maxItemCount ?? 0
         self.maxAgeDays = s.retentionPolicy.maxAgeDays ?? 0
+        self.maxStorageMB = s.retentionPolicy.maxStorageBytes.map { Int($0 / (1024 * 1024)) } ?? 0
         self.automaticUpdates = s.automaticUpdates
         self.recordImages = s.recordImages
         self.moveToTopOnPaste = s.moveToTopOnPaste
@@ -85,12 +87,13 @@ final class SettingsViewModel: ObservableObject {
     func saveGeneralSettings() {
         let count: Int? = maxItemCount == 0 ? nil : maxItemCount
         let days: Int? = maxAgeDays == 0 ? nil : maxAgeDays
+        let storageBytes: Int64? = maxStorageMB == 0 ? nil : Int64(maxStorageMB) * 1024 * 1024
         let updates = automaticUpdates
         let images = recordImages
         let moveTop = moveToTopOnPaste
         let delay = Int(pasteDelayMs.rounded())
         settingsStore.update { s in
-            s.retentionPolicy = RetentionPolicy(maxItemCount: count, maxAgeDays: days)
+            s.retentionPolicy = RetentionPolicy(maxItemCount: count, maxAgeDays: days, maxStorageBytes: storageBytes)
             s.automaticUpdates = updates
             s.recordImages = images
             s.moveToTopOnPaste = moveTop
@@ -247,14 +250,20 @@ final class SettingsViewModel: ObservableObject {
     func runGCNow() {
         let count: Int? = maxItemCount == 0 ? nil : maxItemCount
         let days: Int? = maxAgeDays == 0 ? nil : maxAgeDays
+        let storageBytes: Int64? = maxStorageMB == 0 ? nil : Int64(maxStorageMB) * 1024 * 1024
         do {
+            let compact = try storage.compactLegacyStorage()
             let report = try storage.runGarbageCollection(
-                policy: RetentionPolicy(maxItemCount: count, maxAgeDays: days),
+                policy: RetentionPolicy(maxItemCount: count, maxAgeDays: days, maxStorageBytes: storageBytes),
                 now: Date().timeIntervalSince1970
             )
             refreshStats()
             onDataChanged()
-            statusMessage = "已清理 \(report.deletedItemCount) 条过期记录、\(report.deletedBlobCount) 个孤立大文件"
+            var parts = ["已清理 \(report.deletedItemCount) 条记录、\(report.deletedBlobCount) 个孤立文件"]
+            if compact.convertedTIFFCount > 0 || compact.compressedBlobCount > 0 || compact.savedBytes > 0 {
+                parts.append("压缩节省 \(ByteCountFormatter.string(fromByteCount: compact.savedBytes, countStyle: .file))")
+            }
+            statusMessage = parts.joined(separator: "，")
         } catch {
             statusMessage = "清理失败：\(error.localizedDescription)"
         }
@@ -801,6 +810,24 @@ struct SettingsView: View {
                     .labelsHidden()
                     .frame(width: 130)
                     .onChange(of: viewModel.maxAgeDays) { _, _ in viewModel.saveGeneralSettings() }
+                }
+
+                Divider().opacity(0.4)
+
+                HStack {
+                    Text("最大存储空间")
+                        .font(.system(size: 13))
+                    Spacer()
+                    Picker("", selection: $viewModel.maxStorageMB) {
+                        Text("256 MB").tag(256)
+                        Text("500 MB").tag(500)
+                        Text("1 GB").tag(1024)
+                        Text("2 GB").tag(2048)
+                        Text("无上限").tag(0)
+                    }
+                    .labelsHidden()
+                    .frame(width: 130)
+                    .onChange(of: viewModel.maxStorageMB) { _, _ in viewModel.saveGeneralSettings() }
                 }
 
                 Text("已归档到 Pinboard 看板的条目永久受保护，不会随历史自动清理。")

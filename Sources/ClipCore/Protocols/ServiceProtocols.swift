@@ -22,6 +22,25 @@ public struct GCReport: Sendable, Equatable {
     }
 }
 
+public struct StorageCompactionReport: Sendable, Equatable {
+    public let convertedTIFFCount: Int
+    public let removedDuplicateRepCount: Int
+    public let compressedBlobCount: Int
+    public let savedBytes: Int64
+
+    public init(
+        convertedTIFFCount: Int = 0,
+        removedDuplicateRepCount: Int = 0,
+        compressedBlobCount: Int = 0,
+        savedBytes: Int64 = 0
+    ) {
+        self.convertedTIFFCount = convertedTIFFCount
+        self.removedDuplicateRepCount = removedDuplicateRepCount
+        self.compressedBlobCount = compressedBlobCount
+        self.savedBytes = savedBytes
+    }
+}
+
 public struct BackupImportReport: Sendable, Equatable {
     public let importedItems: Int
     public let importedPinboards: Int
@@ -70,6 +89,7 @@ public protocol ClipStorageProtocol: Sendable {
     func addItem(_ itemID: String, toPinboard pinboardID: String) throws
     func removeItem(_ itemID: String, fromPinboard pinboardID: String) throws
     func pinboardIDs(forItemID itemID: String) throws -> Set<String>
+    func pinboardIDsByItemID(forItemIDs itemIDs: [String]) throws -> [String: Set<String>]
     func fetchItems(inPinboard pinboardID: String, contentType: ContentType?, limit: Int, offset: Int) throws -> [ClipItem]
 
     // Deduplication Management
@@ -81,6 +101,7 @@ public protocol ClipStorageProtocol: Sendable {
 
     // Retention, Stats & Backup
     func runGarbageCollection(policy: RetentionPolicy, now: TimeInterval) throws -> GCReport
+    func compactLegacyStorage() throws -> StorageCompactionReport
     func storageStats() throws -> StorageStats
     func exportBackup(to zipURL: URL) throws
     func importBackup(from zipURL: URL) throws -> BackupImportReport

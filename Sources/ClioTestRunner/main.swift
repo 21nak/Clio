@@ -769,7 +769,7 @@ let tests: [(name: String, body: () throws -> Void)] = [
         let stats = try db1.storageStats()
         try assertEqual(stats.itemCount, 1)
         try assertEqual(stats.pinboardCount, 1)
-        try assertTrue(stats.blobsBytes >= 72 * 1024, "Expected blobsBytes >= 72KB")
+        try assertTrue(stats.blobsBytes > 0 && stats.blobsBytes < 72 * 1024, "Expected compressible blob to be compressed on disk")
 
         try db1.exportBackup(to: zipURL)
         try assertTrue(FileManager.default.fileExists(atPath: zipURL.path))
@@ -1442,6 +1442,148 @@ let tests: [(name: String, body: () throws -> Void)] = [
         try assertEqual(images.count, 2, "Expected both legacy image file and composite browser image to be reclassified as .image")
         try assertEqual(files.count, 1, "Expected PDF file to remain .file")
         try assertEqual(files[0].title, "Report.pdf")
+    }),
+
+    ("Storage Issue #9: transparent LZFSE blob compression, legacy raw reads, and compaction", {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ClioBlobComp-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try BlobStore(baseDirectory: dir)
+
+        // 1. Compressible text/HTML blob shrinks dramatically and round-trips byte-for-byte.
+        let bigHTML = Data(repeating: 0x41, count: 120 * 1024)
+        let htmlHash = try store.writeBlob(bigHTML)
+        let htmlOnDisk = try Data(contentsOf: store.blobURL(for: htmlHash))
+        try assertTrue(BlobStore.isCompressedEnvelope(htmlOnDisk), "Expected LZFSE envelope for compressible blob")
+        try assertTrue(htmlOnDisk.count < 8 * 1024, "Expected >90% compression on repetitive HTML")
+        try assertEqual(try store.readBlob(hash: htmlHash), bigHTML)
+
+        // 2. PNG stays raw (never double-compressed) and round-trips byte-for-byte.
+        let png = makeSamplePNG(width: 400, height: 300)
+        let pngHash = try store.writeBlob(png)
+        let pngOnDisk = try Data(contentsOf: store.blobURL(for: pngHash))
+        try assertTrue(!BlobStore.isCompressedEnvelope(pngOnDisk), "PNG must not be wrapped in LZFSE")
+        try assertEqual(try store.readBlob(hash: pngHash), png)
+
+        // 3. Legacy raw uncompressed blob on disk reads fine and compacts in place.
+        let legacyData = Data(String(repeating: "<p>Hello Clio Clipboard</p>", count: 4000).utf8)
+        let legacyHash = BlobStore.sha256Hex(for: legacyData)
+        let legacyURL = store.blobURL(for: legacyHash)
+        try FileManager.default.createDirectory(at: legacyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try legacyData.write(to: legacyURL)
+        try assertEqual(try store.readBlob(hash: legacyHash), legacyData)
+
+        let compact = try store.compactExistingBlobs()
+        try assertEqual(compact.compressedCount, 1)
+        try assertTrue(compact.savedBytes > 80 * 1024)
+        try assertTrue(BlobStore.isCompressedEnvelope(try Data(contentsOf: legacyURL)))
+        try assertEqual(try store.readBlob(hash: legacyHash), legacyData)
+    }),
+
+    ("Storage Issue #9: RetentionPolicy default 500 MB cap, legacy decode, and cap GC protects Pinboards", {
+        let legacyPolicy = try JSONDecoder().decode(RetentionPolicy.self, from: Data(#"{"maxItemCount":500,"maxAgeDays":7}"#.utf8))
+        try assertEqual(legacyPolicy.maxStorageBytes, RetentionPolicy.defaultMaxStorageBytes)
+        let unlimitedPolicy = try JSONDecoder().decode(RetentionPolicy.self, from: Data(#"{"maxItemCount":500,"maxAgeDays":7,"maxStorageBytes":null}"#.utf8))
+        try assertTrue(unlimitedPolicy.maxStorageBytes == nil)
+
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Create incompressible random blobs (each ~120 KB) so allocated disk usage exceeds cap deterministically.
+        func randomBytes(_ count: Int, seed: UInt8) -> Data {
+            var rng: UInt64 = 0x9E3779B97F4A7C15 ^ UInt64(seed)
+            var bytes = [UInt8](repeating: 0, count: count)
+            for i in 0..<count {
+                rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27
+                bytes[i] = UInt8(truncatingIfNeeded: rng &* 0x2545F4914F6CDD1D)
+            }
+            return Data(bytes)
+        }
+
+        let board = try db.createPinboard(name: "收藏", colorHex: "#FF9500")
+        let pinnedItem = try db.upsertClip(NewClipPayload(
+            contentHash: "cap-pinned",
+            contentType: .image,
+            title: "Pinned Old",
+            representations: [ClipRepresentationInput(uti: "public.png", data: randomBytes(120 * 1024, seed: 1))],
+            timestamp: 100
+        )).item
+        try db.addItem(pinnedItem.id, toPinboard: board.id)
+
+        for i in 2...6 {
+            _ = try db.upsertClip(NewClipPayload(
+                contentHash: "cap-unpinned-\(i)",
+                contentType: .image,
+                title: "Unpinned \(i)",
+                representations: [ClipRepresentationInput(uti: "public.png", data: randomBytes(120 * 1024, seed: UInt8(i)))],
+                timestamp: TimeInterval(100 * i)
+            ))
+        }
+
+        let beforeStats = try db.storageStats()
+        try assertTrue(beforeStats.totalBytes > 600 * 1024)
+
+        let report = try db.runGarbageCollection(
+            policy: RetentionPolicy(maxItemCount: nil, maxAgeDays: nil, maxStorageBytes: 350 * 1024),
+            now: 10_000
+        )
+        try assertTrue(report.deletedItemCount >= 3, "Expected oldest unpinned items evicted to meet storage cap")
+        try assertTrue(report.deletedBlobCount >= 3)
+        let afterStats = try db.storageStats()
+        try assertTrue(afterStats.totalBytes <= 350 * 1024, "Expected totalBytes <= 350KB, got \(afterStats.totalBytes)")
+        let remainingIDs = Set(try db.fetchHistory(limit: 20, offset: 0, contentType: nil).map(\.id))
+        try assertTrue(remainingIDs.contains(pinnedItem.id), "Pinned item must survive storage-cap eviction")
+        // Verify batch pinboard lookup matches per-item lookup.
+        let batchBoards = try db.pinboardIDsByItemID(forItemIDs: Array(remainingIDs))
+        try assertEqual(batchBoards[pinnedItem.id], Set([board.id]))
+    }),
+
+    ("Storage Issue #9: compactLegacyStorage converts standalone TIFF to PNG and removes duplicate Apple PNG", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Build an uncompressed 8-bit RGB TIFF (~1 MB) from a 600x450 CGImage.
+        let png = makeSamplePNG(width: 600, height: 450)
+        let src = CGImageSourceCreateWithData(png as CFData, nil)!
+        let tiffMutable = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(tiffMutable, UTType.tiff.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImageFromSource(dest, src, 0, nil)
+        CGImageDestinationFinalize(dest)
+        let tiff = tiffMutable as Data
+        try assertTrue(tiff.count > png.count * 5, "Expected uncompressed TIFF much larger than PNG")
+
+        let tiffItem = try db.upsertClip(NewClipPayload(
+            contentHash: "legacy-tiff-only",
+            contentType: .image,
+            title: "Legacy TIFF",
+            representations: [ClipRepresentationInput(uti: "public.tiff", data: tiff)],
+            timestamp: 1000
+        )).item
+
+        let dupPNG = makeTextPNG(text: "DUP")
+        let dupItem = try db.upsertClip(NewClipPayload(
+            contentHash: "legacy-dup-png",
+            contentType: .image,
+            title: "Legacy Dup PNG",
+            representations: [
+                ClipRepresentationInput(uti: "public.png", data: dupPNG),
+                ClipRepresentationInput(uti: "Apple PNG pasteboard type", data: dupPNG)
+            ],
+            timestamp: 2000
+        )).item
+
+        let compact = try db.compactLegacyStorage()
+        try assertEqual(compact.convertedTIFFCount, 1)
+        try assertEqual(compact.removedDuplicateRepCount, 1)
+
+        let tiffReps = try db.fetchRepresentations(forItemID: tiffItem.id)
+        try assertEqual(tiffReps.count, 1)
+        try assertEqual(tiffReps[0].uti, "public.png")
+        let transcoded = try db.loadRepresentationData(tiffReps[0])!
+        try assertTrue(transcoded.count < tiff.count / 5, "Expected PNG significantly smaller than TIFF")
+
+        let dupReps = try db.fetchRepresentations(forItemID: dupItem.id)
+        try assertEqual(dupReps.count, 1)
+        try assertEqual(dupReps[0].uti, "public.png")
     })
 ]
 
