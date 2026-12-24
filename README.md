@@ -60,11 +60,11 @@
 
 Download the latest `.dmg` or `.zip` from **[GitHub Releases](https://github.com/21nak/Clio/releases/latest)**, drag **Clio.app** into `/Applications`.
 
-**Upgrading from 1.3.0 or earlier:** Install 1.4.0 manually first. Earlier versions lack the manual package button. This build is not notarized and macOS may block it.
+**Migration:** Versions through 1.4.1 are not notarized and macOS may block them. Wait for a release explicitly identified as Developer ID signed and notarized, then install it manually from the official source. macOS may request first-launch confirmation and a fresh Accessibility grant.
 
 **Preferences → General → 自动更新** defaults to on. Clio checks stable GitHub releases at launch and every 24 hours without sending clipboard data. Turning it off cancels checks, downloads and pending installs. Clio waits while the shelf, settings or menu are open, a copy or paste is active, or input occurred within 10 seconds. When macOS permits installation, Clio restarts in the background without requesting focus. It attempts to restore the old version if launch fails or times out.
 
-If macOS declines, Clio keeps the current app and cached ZIP without a pop-up. Click **打开安装包…** in General to verify and open the ZIP, quit the old app, then drag the extracted app into Applications. Missing or damaged cache files require another download. Official GitHub releases must include `Clio-vX.Y.Z-macos-arm64.zip` with a matching `Clio.app`. Size and SHA-256 check integrity, not publisher identity. Downloads retain quarantine and automatic installation requires macOS code signature and Gatekeeper checks.
+Updates must match the installed release’s Apple team and bundle identifier and pass Developer ID, notarization, integrity and Gatekeeper checks. Size and SHA-256 alone do not authenticate a publisher. **打开安装包…** rechecks the package. If security checks fail, keep the existing app and respect system warnings.
 
 ## Build from Source
 
@@ -74,13 +74,11 @@ No full Xcode installation is required — Swift Command Line Tools (Swift 6.0+)
 # Run the test suite
 ./scripts/run-tests.sh
 
-# Build and assemble build/Clio.app
-./scripts/bundle-app.sh --release
-
-# Install to /Applications
-ditto build/Clio.app /Applications/Clio.app
-open /Applications/Clio.app
+# Local development only: build/Clio Dev.app, separate identifier and data directory
+./scripts/bundle-app.sh --debug
 ```
+
+See [distribution and upgrade acceptance](DISTRIBUTION.md) for release builds.
 
 ### Accessibility Permission (for Direct Paste)
 

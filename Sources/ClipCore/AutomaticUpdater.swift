@@ -32,6 +32,10 @@ package final class AutomaticUpdater: ObservableObject {
             status = "已关闭自动更新"
             return
         }
+        guard bundle.bundleIdentifier == ClioConstants.bundleIdentifier else {
+            status = "开发构建不安装正式版更新"
+            return
+        }
         guard worker == nil, let current = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return }
         worker = Task { [weak self] in
             while !Task.isCancelled {
@@ -101,9 +105,10 @@ package final class AutomaticUpdater: ObservableObject {
                 NSApp.terminate(nil)
                 return
             } catch ReleaseUpdate.InstallError.rejected {
-                reason = "macOS 未允许自动安装，请手动升级"
+                reason = "macOS 未允许自动安装，已保留当前版本"
             } catch ReleaseUpdate.InstallError.invalid {
-                throw CocoaError(.fileReadCorruptFile)
+                status = "更新包身份或公证校验失败，已保留当前版本"
+                return
             } catch {
                 try Task.checkCancellation()
             }
@@ -173,7 +178,7 @@ package final class AutomaticUpdater: ObservableObject {
         canOpen = false
         Task {
             do {
-                let copy = try await release.manualCopy(file)
+                let copy = try await release.manualCopy(file, app: bundle.bundleURL)
                 guard manual?.0.digest == release.digest else { return }
                 canOpen = true
                 if !NSWorkspace.shared.open(copy) {
@@ -183,7 +188,7 @@ package final class AutomaticUpdater: ObservableObject {
             } catch {
                 guard manual?.0.digest == release.digest else { return }
                 manual = nil
-                status = "安装包已丢失或校验失败，未打开"
+                status = "安装包或系统安全检查未通过，未打开"
             }
         }
     }

@@ -10,7 +10,8 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
 
     public static func defaultBaseDirectory() -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return appSupport.appendingPathComponent(ClioConstants.appName, isDirectory: true)
+        let name = Bundle.main.bundleIdentifier == "com.clio.app.dev" ? "Clio Dev" : ClioConstants.appName
+        return appSupport.appendingPathComponent(name, isDirectory: true)
     }
 
     public init(baseDirectory: URL = DatabaseManager.defaultBaseDirectory()) throws {

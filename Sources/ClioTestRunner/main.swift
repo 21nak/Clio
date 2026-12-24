@@ -7,6 +7,7 @@ import ClipUI
 import CoreGraphics
 import Foundation
 import ImageIO
+import Security
 import UniformTypeIdentifiers
 
 // MARK: - Minimal Zero-Macro Test Harness (CLT-safe)
@@ -174,6 +175,47 @@ func exerciseSwap(failLaunch: Bool) async throws {
 // MARK: - Test Cases
 
 let tests: [(name: String, body: () throws -> Void)] = [
+    ("Distribution: compiled requirement binds Apple Developer ID, bundle, team and notarization", {
+        for team in ["AAAAA11111", "BBBBB22222"] {
+            let requirement = try DistributionTrust.requirement(team: team)
+            var string: CFString?
+            try assertEqual(SecRequirementCopyString(requirement, [], &string), errSecSuccess)
+            let rule = string as String? ?? ""
+            for clause in ["identifier \"com.clio.app\"", "anchor apple generic", "1.2.840.113635.100.6.2.6",
+                           "1.2.840.113635.100.6.1.13", "certificate leaf[subject.OU] = \(team)", "notarized"] {
+                try assertTrue(rule.contains(clause), "Missing requirement: \(clause)")
+            }
+            try assertTrue(!rule.contains(" or "))
+        }
+    }),
+    ("Distribution: team continuity rejects a different team or missing signed team", {
+        try DistributionTrust.checkTeam("AAAAA11111", expected: "AAAAA11111")
+        for candidate in ["BBBBB22222", nil] {
+            do {
+                try DistributionTrust.checkTeam(candidate, expected: "AAAAA11111")
+                throw AssertionError(message: "Accepted a different team")
+            } catch ReleaseUpdate.InstallError.invalid {}
+        }
+    }),
+    ("Distribution: absent or malformed team cannot supply an update requirement", {
+        for team in ["", "short", "AAAAA11111\n", "AAAAA11111\" or true"] {
+            do {
+                _ = try DistributionTrust.requirement(team: team)
+                throw AssertionError(message: "Accepted malformed team")
+            } catch ReleaseUpdate.InstallError.invalid {}
+        }
+    }),
+    ("Distribution: local runner cannot bootstrap or impersonate a release", {
+        do {
+            _ = try DistributionTrust.runningTeam()
+            throw AssertionError(message: "Accepted local process as publisher")
+        } catch ReleaseUpdate.InstallError.invalid {}
+        guard let executable = Bundle.main.executableURL else { throw AssertionError(message: "Missing runner") }
+        do {
+            try DistributionTrust.verify(executable, team: "AAAAA11111")
+            throw AssertionError(message: "Accepted local executable as update")
+        } catch ReleaseUpdate.InstallError.invalid {}
+    }),
     ("Updates: swap keeps old app until successful launch", {
         try MainActor.assumeIsolated { try runUpdateTest { try await exerciseSwap(failLaunch: false) } }
     }),

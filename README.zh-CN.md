@@ -60,11 +60,11 @@
 
 前往 **[GitHub Releases](https://github.com/21nak/Clio/releases/latest)** 下载最新的 `.dmg` 或 `.zip`，将 **Clio.app** 拖入 `/Applications`。
 
-**从 1.3.0 或更早版本升级：** 请先手动安装 1.4.0。旧版没有下面的手动入口。此版本未获 Apple 公证，macOS 可能阻止打开。
+**从旧版迁移：** 1.4.1 及更早版本未经 Apple 公证，macOS 可能拒绝打开。请等待明确标为 Developer ID 签名且已公证的新版本，再从官方渠道手动安装一次。首次打开可能需要确认，旧版辅助功能授权也可能需要重新授予。
 
 「偏好设置 → 通用 → 自动更新」默认开启。启动时和每 24 小时检查 GitHub 正式版，后台下载，不发送剪贴板内容。关闭会取消检查、下载和待安装更新。面板、设置或菜单打开，正在复制粘贴，或最近 10 秒有键鼠操作时，Clio 等待空闲。系统允许时在后台替换、重启，不主动抢焦点。新版启动报错或超时会尝试恢复旧版。
 
-系统拒绝时保留旧版，不弹窗、不反复下载。到「自动更新」下点「打开安装包…」，校验后由系统打开 ZIP；退出旧版，再将解压的 Clio 拖入「应用程序」。缓存被清理或校验失败时需重新下载。GitHub 正式版 `Clio-vX.Y.Z-macos-arm64.zip` 须包含版本与标签一致的 `Clio.app`。大小和 SHA-256 只检查完整性，不能证明发布者身份。下载保留隔离标记，自动安装还须通过 macOS 代码签名和 Gatekeeper 检查。
+新版更新包必须来自与当前正式应用相同的 Apple 团队，使用相同 Bundle ID，通过 Developer ID、Apple 公证、完整性和 Gatekeeper 检查。大小与 SHA-256 本身不证明发布者身份。「打开安装包…」也会重新检查。安全检查失败时保留旧版，请勿忽略系统警告。
 
 ## 从源码编译
 
@@ -74,13 +74,11 @@
 # 运行测试套件
 ./scripts/run-tests.sh
 
-# 编译并打包签名 build/Clio.app
-./scripts/bundle-app.sh --release
-
-# 安装到 /Applications 并启动
-ditto build/Clio.app /Applications/Clio.app
-open /Applications/Clio.app
+# 本地开发包：build/Clio Dev.app（独立标识和数据目录，不用于分发）
+./scripts/bundle-app.sh --debug
 ```
+
+正式构建及跨版本权限验收见 [发行说明](DISTRIBUTION.md)。
 
 ### 辅助功能权限（用于回车直接粘贴）
 
