@@ -117,6 +117,32 @@ final class OfflineProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+// Serve only release metadata. An attempted ZIP request must fail, not reach the network.
+final class MetadataProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let url = request.url, url.lastPathComponent == "latest" else {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: releaseFixture())
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+@MainActor
+func isolatedUpdater(_ cache: URL, offline: Bool = false) -> AutomaticUpdater {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = offline ? [OfflineProtocol.self] : [MetadataProtocol.self]
+    let updater = AutomaticUpdater(session: URLSession(configuration: config), cache: cache)
+    updater.isIdle = { true }
+    return updater
+}
+
 func releaseFixture(prerelease: Bool = false, draft: Bool = false, host: String = "github.com") -> Data {
     #if arch(arm64)
     let arch = "arm64"
@@ -166,7 +192,7 @@ func exerciseSwap(failLaunch: Bool) async throws {
             if failLaunch { throw URLError(.timedOut) }
         }
         try assertTrue(!failLaunch)
-    } catch let error as URLError where failLaunch && error.code == .timedOut {}
+    } catch ReleaseUpdate.InstallError.launchFailed where failLaunch {}
     try assertEqual(try version(app), failLaunch ? "1.0.0" : "1.1.0")
     try assertEqual(try version(staged), failLaunch ? "1.1.0" : "1.0.0")
 }
@@ -174,6 +200,117 @@ func exerciseSwap(failLaunch: Bool) async throws {
 // MARK: - Test Cases
 
 let tests: [(name: String, body: () throws -> Void)] = [
+    ("Updates: security rejection takes precedence over a read-only directory", {
+        for writable in [true, false] {
+            do {
+                try ReleaseUpdate.checkInstallation(assessment: 3, writable: writable)
+                throw AssertionError(message: "Allowed a rejected package")
+            } catch ReleaseUpdate.InstallError.rejected {}
+        }
+        do {
+            try ReleaseUpdate.checkInstallation(assessment: 0, writable: false)
+            throw AssertionError(message: "Allowed automatic install in a read-only directory")
+        } catch ReleaseUpdate.InstallError.directoryNotWritable {}
+        try ReleaseUpdate.checkInstallation(assessment: 0, writable: true)
+    }),
+    ("Updates: legacy rejection and ambiguous manual hints never restore the button", {
+        try MainActor.assumeIsolated {
+            try runUpdateTest {
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+                defer { try? FileManager.default.removeItem(at: dir) }
+                let metadata = releaseFixture()
+                let release = try ReleaseUpdate.parse(metadata, current: "1.0.0")!
+                try Data("abc".utf8).write(to: dir.appendingPathComponent(release.url.lastPathComponent))
+                for reason in ["macOS 未允许自动安装，请手动升级", "无法自动安装，请手动升级", "自动更新未完成，已保留旧版"] {
+                    let legacy = ["metadata": metadata.base64EncodedString(), "reason": reason]
+                    try JSONEncoder().encode(legacy).write(to: dir.appendingPathComponent("manual.json"))
+                    let updater = isolatedUpdater(dir)
+                    await updater.check(current: "1.0.0")
+                    try assertTrue(!updater.canOpen && !updater.status.contains("手动升级"))
+                    try assertTrue(updater.status.contains(reason.hasPrefix("macOS") ? "安全检查" : "未完成"))
+                }
+            }
+        }
+    }),
+    ("Updates: rejection, invalid package and failed launch survive missing cache and restart", {
+        try MainActor.assumeIsolated {
+            try runUpdateTest {
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: dir) }
+                let metadata = releaseFixture()
+                let release = try ReleaseUpdate.parse(metadata, current: "1.0.0")!
+                let cases: [(Error, String)] = [(ReleaseUpdate.InstallError.rejected, "安全检查"),
+                    (ReleaseUpdate.InstallError.invalid, "校验失败"), (URLError(.cannotDecodeContentData), "损坏"),
+                    (ReleaseUpdate.InstallError.launchFailed, "已恢复旧版"), (ReleaseUpdate.InstallError.rollbackFailed, "均失败"),
+                    (CocoaError(.fileWriteUnknown), "停止重试")]
+                for (error, message) in cases {
+                    isolatedUpdater(dir).record(.init(error), release: release, metadata: metadata)
+                    for offline in [false, true] {
+                        let next = isolatedUpdater(dir, offline: offline)
+                        await next.check(current: "1.0.0")
+                        try assertTrue(!next.canOpen && next.status.contains(message), next.status)
+                        try assertEqual(next.status.contains("检查新版失败"), offline)
+                    }
+                }
+            }
+        }
+    }),
+    ("Updates: only verified directory failures allow manual action; changed bytes revoke it", {
+        try MainActor.assumeIsolated {
+            try runUpdateTest {
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: dir) }
+                let metadata = releaseFixture()
+                let release = try ReleaseUpdate.parse(metadata, current: "1.0.0")!
+                let file = dir.appendingPathComponent(release.url.lastPathComponent)
+                let updater = isolatedUpdater(dir)
+                updater.record(.directoryNotWritable, release: release, metadata: metadata)
+                try Data("abc".utf8).write(to: file)
+                try assertTrue(updater.canOpen && updater.status.contains("目录不可写"))
+                try Data("abd".utf8).write(to: file)
+                updater.openPackage()
+                for _ in 0..<50 where !updater.status.contains("损坏") {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                try assertTrue(!updater.canOpen && updater.status.contains("损坏"), updater.status)
+                try Data("abc".utf8).write(to: file)
+                let next = isolatedUpdater(dir)
+                await next.check(current: "1.0.0")
+                try assertTrue(!next.canOpen && next.status.contains("损坏"))
+            }
+        }
+    }),
+    ("Updates: a cached manual decision alone cannot enable an unverified package", {
+        try MainActor.assumeIsolated {
+            try runUpdateTest {
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: dir) }
+                let metadata = releaseFixture()
+                let release = try ReleaseUpdate.parse(metadata, current: "1.0.0")!
+                isolatedUpdater(dir).record(.directoryNotWritable, release: release, metadata: metadata)
+                try Data("abc".utf8).write(to: dir.appendingPathComponent(release.url.lastPathComponent))
+                let next = isolatedUpdater(dir)
+                await next.check(current: "1.0.0")
+                try assertTrue(!next.canOpen && next.status.contains("校验失败"), next.status)
+            }
+        }
+    }),
+    ("Updates: an earlier failed release does not suppress a later version", {
+        try MainActor.assumeIsolated {
+            try runUpdateTest {
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: dir) }
+                let old = Data(String(decoding: releaseFixture(), as: UTF8.self).replacingOccurrences(of: "1.10.0", with: "1.9.0").utf8)
+                let prior = try ReleaseUpdate.parse(old, current: "1.0.0")!
+                isolatedUpdater(dir).record(.rejected, release: prior, metadata: old)
+                let next = isolatedUpdater(dir)
+                await next.check(current: "1.0.0")
+                // The new ZIP request reaches the isolated offline endpoint, not the old rejection.
+                try assertTrue(!next.canOpen && next.status.contains("下载失败"), next.status)
+            }
+        }
+    }),
     ("Updates: swap keeps old app until successful launch", {
         try MainActor.assumeIsolated { try runUpdateTest { try await exerciseSwap(failLaunch: false) } }
     }),

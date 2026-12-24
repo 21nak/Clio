@@ -8,7 +8,8 @@ package final class AutomaticUpdater: ObservableObject {
     private let cache: URL
     package private(set) var restarting = false
     private var worker: Task<Void, Never>?
-    private var manual: (ReleaseUpdate, URL)?
+    private var manual: (release: ReleaseUpdate, file: URL, metadata: Data)?
+    private var opening: Task<Void, Never>?
     @Published package private(set) var status = "正在检查更新…"
     @Published package private(set) var canOpen = false
     package var isIdle: () -> Bool = { false }
@@ -27,6 +28,8 @@ package final class AutomaticUpdater: ObservableObject {
         guard enabled else {
             worker?.cancel()
             worker = nil
+            opening?.cancel()
+            opening = nil
             manual = nil
             canOpen = false
             status = "已关闭自动更新"
@@ -41,18 +44,27 @@ package final class AutomaticUpdater: ObservableObject {
         }
     }
 
-    private func check(current: String) async {
+    package func check(current: String) async {
         status = "正在检查更新…"
         manual = nil
         canOpen = false
-        var declined: (ReleaseUpdate, String)?
+        var previous: ReleaseUpdate?
         if let data = try? Data(contentsOf: failure),
-           let saved = try? JSONDecoder().decode(ManualUpdate.self, from: data),
+           let saved = try? JSONDecoder().decode(Attempt.self, from: data),
            let release = try? ReleaseUpdate.parse(saved.metadata, current: current) {
-            declined = (release, saved.reason)
-            let file = cache.appendingPathComponent(release.url.lastPathComponent)
-            if (try? await release.validateArchive(file)) != nil, !Task.isCancelled {
-                showManual(release, file: file, reason: saved.reason)
+            previous = release
+            status = "\(release.version) · \(saved.message)"
+            if saved.outcome == .directoryNotWritable {
+                let file = cache.appendingPathComponent(release.url.lastPathComponent)
+                do {
+                    let staged = try await release.prepare(zip: file, app: bundle.bundleURL, forManualCopy: true)
+                    defer { try? FileManager.default.removeItem(at: staged) }
+                    try Task.checkCancellation()
+                    showManual(release, file: file, metadata: saved.metadata)
+                } catch {
+                    if Task.isCancelled { return }
+                    record(Outcome(error, manual: true), release: release, metadata: saved.metadata)
+                }
             }
         }
         do {
@@ -65,53 +77,54 @@ package final class AutomaticUpdater: ObservableObject {
                 status = "当前版本 \(current) 已是最新版本"
                 return
             }
-            if let (saved, _) = manual, saved.version == release.version, saved.digest == release.digest { return }
+            // A terminal result belongs to the release, not to the lifetime of its cached ZIP.
+            if previous?.version == release.version && previous?.digest == release.digest { return }
+            previous = nil
             canOpen = false
             manual = nil
             status = "正在下载并校验 Clio \(release.version)…"
-            let zip = try await release.download(session: session, to: cache)
-            try Task.checkCancellation()
-            if let (prior, reason) = declined, prior.version == release.version, prior.digest == release.digest {
-                showManual(release, file: zip, reason: reason)
+            let zip: URL
+            do {
+                zip = try await release.download(session: session, to: cache)
+            } catch let error as URLError where error.code == .cannotDecodeContentData {
+                if !Task.isCancelled { record(.invalid, release: release, metadata: metadata) }
                 return
             }
+            try Task.checkCancellation()
             status = "Clio \(release.version) 已下载，等待空闲时安装"
-            var reason = "无法自动安装，请手动升级"
             do {
                 let folder = try await prepareWhenIdle(release, zip: zip)
                 var keepBackup = false
                 defer { if !keepBackup { try? FileManager.default.removeItem(at: folder) } }
                 try Task.checkCancellation()
                 guard let launch else { return }
-                reason = "自动更新未完成，已保留旧版"
-                try remember(metadata, reason: reason)
+                try remember(Attempt(metadata: metadata, outcome: .interrupted))
                 restarting = true
                 do {
                     try await ReleaseUpdate.replace(app: bundle.bundleURL, folder: folder, current: current, launch: launch)
                 } catch ReleaseUpdate.InstallError.rollbackFailed {
                     restarting = false
                     keepBackup = true
-                    reason = "恢复失败，旧版保存在 \(folder.path)"
-                    throw ReleaseUpdate.InstallError.rollbackFailed
+                    record(.rollbackFailed, release: release, metadata: metadata, detail: "恢复失败，旧版保存在 \(folder.path)")
+                    return
                 } catch {
                     restarting = false
                     throw error
                 }
                 restarting = false
                 NSApp.terminate(nil)
-                return
-            } catch ReleaseUpdate.InstallError.rejected {
-                reason = "macOS 未允许自动安装，请手动升级"
-            } catch ReleaseUpdate.InstallError.invalid {
-                throw CocoaError(.fileReadCorruptFile)
             } catch {
-                try Task.checkCancellation()
+                guard !Task.isCancelled else { return }
+                let outcome = Outcome(error)
+                record(outcome, release: release, metadata: metadata)
             }
-            try Task.checkCancellation()
-            try remember(metadata, reason: reason)
-            showManual(release, file: zip, reason: reason)
         } catch {
-            if !Task.isCancelled && manual == nil { status = "检查、下载或校验失败，已保留当前版本" }
+            guard !Task.isCancelled else { return }
+            if previous != nil {
+                status += "（检查新版失败）"
+            } else {
+                status = "检查或下载失败，稍后重试"
+            }
         }
     }
 
@@ -126,18 +139,72 @@ package final class AutomaticUpdater: ObservableObject {
         }
     }
 
-    private struct ManualUpdate: Codable {
+    package enum Outcome: String, Codable {
+        case rejected, invalid, directoryNotWritable, interrupted, launchFailed, rollbackFailed, failed, manualFailed
+
+        package init(_ error: Error, manual: Bool = false) {
+            switch error {
+            case ReleaseUpdate.InstallError.rejected: self = .rejected
+            case ReleaseUpdate.InstallError.invalid: self = .invalid
+            case let error as URLError where error.code == .cannotDecodeContentData: self = .invalid
+            case ReleaseUpdate.InstallError.directoryNotWritable: self = .directoryNotWritable
+            case ReleaseUpdate.InstallError.launchFailed: self = .launchFailed
+            case ReleaseUpdate.InstallError.rollbackFailed: self = .rollbackFailed
+            default: self = manual ? .manualFailed : .failed
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .rejected: return "macOS 安全检查未通过，已保留当前版本"
+            case .invalid: return "更新包损坏或签名、版本校验失败，已停止安装"
+            case .directoryNotWritable: return "安装目录不可写，可手动安装"
+            case .interrupted: return "上次更新未完成，已停止自动重试"
+            case .launchFailed: return "新版启动失败，已恢复旧版"
+            case .rollbackFailed: return "新版启动及恢复旧版均失败"
+            case .manualFailed: return "安装包丢失或复核失败，未打开"
+            case .failed: return "自动安装失败，已停止重试"
+            }
+        }
+    }
+
+    private struct Attempt: Codable {
         let metadata: Data
-        let reason: String
+        let outcome: Outcome?
+        var reason: String?
+
+        var message: String {
+            if let outcome { return outcome == .rollbackFailed ? reason ?? outcome.message : outcome.message }
+            // v1.4.x stored a display string, never proof of a successful security check.
+            if reason == "macOS 未允许自动安装，请手动升级" { return Outcome.rejected.message }
+            if let reason, reason.hasPrefix("恢复失败，旧版保存在 ") { return reason }
+            return Outcome.interrupted.message
+        }
     }
 
-    private func remember(_ metadata: Data, reason: String) throws {
-        try JSONEncoder().encode(ManualUpdate(metadata: metadata, reason: reason)).write(to: failure, options: .atomic)
+    private func remember(_ attempt: Attempt) throws {
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try JSONEncoder().encode(attempt).write(to: failure, options: .atomic)
     }
 
-    private func showManual(_ release: ReleaseUpdate, file: URL, reason: String) {
-        manual = (release, file)
-        status = "\(release.version) · \(reason)"
+    package func record(_ outcome: Outcome, release: ReleaseUpdate, metadata: Data, detail: String? = nil) {
+        manual = nil
+        canOpen = false
+        let attempt = Attempt(metadata: metadata, outcome: outcome, reason: detail)
+        status = "\(release.version) · \(attempt.message)"
+        do {
+            try remember(attempt)
+            if outcome == .directoryNotWritable {
+                showManual(release, file: cache.appendingPathComponent(release.url.lastPathComponent), metadata: metadata)
+            }
+        } catch {
+            status += "（未能保存更新状态）"
+        }
+    }
+
+    private func showManual(_ release: ReleaseUpdate, file: URL, metadata: Data) {
+        manual = (release, file, metadata)
+        status = "\(release.version) · \(Outcome.directoryNotWritable.message)"
         canOpen = true
     }
 
@@ -169,21 +236,20 @@ package final class AutomaticUpdater: ObservableObject {
     }
 
     package func openPackage() {
-        guard let (release, file) = manual else { return }
+        guard canOpen, let (release, file, metadata) = manual else { return }
         canOpen = false
-        Task {
+        opening = Task {
             do {
-                let copy = try await release.manualCopy(file)
-                guard manual?.0.digest == release.digest else { return }
+                let copy = try await release.manualCopy(file, app: bundle.bundleURL)
+                guard !Task.isCancelled, manual?.release.digest == release.digest else { return }
                 canOpen = true
                 if !NSWorkspace.shared.open(copy) {
                     status = "无法打开安装包，已在访达中显示"
                     NSWorkspace.shared.activateFileViewerSelecting([copy])
                 }
             } catch {
-                guard manual?.0.digest == release.digest else { return }
-                manual = nil
-                status = "安装包已丢失或校验失败，未打开"
+                guard !Task.isCancelled, manual?.release.digest == release.digest else { return }
+                record(Outcome(error, manual: true), release: release, metadata: metadata)
             }
         }
     }

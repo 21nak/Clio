@@ -64,7 +64,7 @@ Download the latest `.dmg` or `.zip` from **[GitHub Releases](https://github.com
 
 **Preferences → General → 自动更新** defaults to on. Clio checks stable GitHub releases at launch and every 24 hours without sending clipboard data. Turning it off cancels checks, downloads and pending installs. Clio waits while the shelf, settings or menu are open, a copy or paste is active, or input occurred within 10 seconds. When macOS permits installation, Clio restarts in the background without requesting focus. It attempts to restore the old version if launch fails or times out.
 
-If macOS declines, Clio keeps the current app and cached ZIP without a pop-up. Click **打开安装包…** in General to verify and open the ZIP, quit the old app, then drag the extracted app into Applications. Missing or damaged cache files require another download. Official GitHub releases must include `Clio-vX.Y.Z-macos-arm64.zip` with a matching `Clio.app`. Size and SHA-256 check integrity, not publisher identity. Downloads retain quarantine and automatic installation requires macOS code signature and Gatekeeper checks.
+If macOS rejects an update, validation fails, or the new app fails to launch, Settings explains why without offering the same package or retrying installation. Only a checked package blocked by an unwritable install directory gets an **打开安装包…** button. Clio checks it again on click and continues looking for later releases. Official GitHub releases must include `Clio-vX.Y.Z-macos-arm64.zip` with a matching `Clio.app`. Size and SHA-256 check integrity, not publisher identity. Downloads retain quarantine and installation requires macOS code signature and Gatekeeper checks.
 
 ## Build from Source
 
