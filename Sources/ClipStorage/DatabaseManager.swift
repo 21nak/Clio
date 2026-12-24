@@ -1,6 +1,8 @@
 import ClipCore
 import Foundation
 import GRDB
+import ImageIO
+import UniformTypeIdentifiers
 
 public final class DatabaseManager: ClipStorageProtocol, Sendable {
     public let baseDirectory: URL
@@ -675,6 +677,29 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
         }
     }
 
+    public func pinboardIDsByItemID(forItemIDs itemIDs: [String]) throws -> [String: Set<String>] {
+        guard !itemIDs.isEmpty else { return [:] }
+        return try dbPool.read { db in
+            var result: [String: Set<String>] = [:]
+            let chunkSize = 500
+            for start in stride(from: 0, to: itemIDs.count, by: chunkSize) {
+                let chunk = Array(itemIDs[start..<min(start + chunkSize, itemIDs.count)])
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: "SELECT item_id, pinboard_id FROM pinboard_items WHERE item_id IN (\(placeholders))",
+                    arguments: StatementArguments(chunk)
+                )
+                for row in rows {
+                    let itemID: String = row["item_id"]
+                    let boardID: String = row["pinboard_id"]
+                    result[itemID, default: []].insert(boardID)
+                }
+            }
+            return result
+        }
+    }
+
     public func fetchItems(
         inPinboard pinboardID: String,
         contentType: ContentType? = nil,
@@ -727,7 +752,7 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
                         sql: "UPDATE clip_items SET dedup_key = ?, preview_meta_json = ? WHERE id = ?",
                         arguments: [key, updatedMetaJSON, item.id]
                     )
-                } else {
+                } else if (row["dedup_key"] as String?) != key {
                     try db.execute(
                         sql: "UPDATE clip_items SET dedup_key = ? WHERE id = ?",
                         arguments: [key, item.id]
@@ -1092,7 +1117,57 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
             }
         }
 
-        let (deletedBlobs, deletedThumbs) = try cleanupOrphanFiles()
+        var (deletedBlobs, deletedThumbs) = try cleanupOrphanFiles()
+
+        if let maxStorageBytes = policy.maxStorageBytes, maxStorageBytes > 0 {
+            for _ in 0..<20 {
+                let currentBytes = try storageStats().totalBytes
+                guard currentBytes > maxStorageBytes else { break }
+                let excess = currentBytes - maxStorageBytes
+
+                let candidateIDs: [String] = try dbPool.read { db in
+                    let rows = try Row.fetchAll(
+                        db,
+                        sql: """
+                        SELECT id, byte_size FROM clip_items
+                        WHERE id NOT IN (SELECT DISTINCT item_id FROM pinboard_items)
+                        ORDER BY last_copied_at ASC
+                        LIMIT 200
+                        """
+                    )
+                    var selected: [String] = []
+                    var reclaimedEstimate: Int64 = 0
+                    for row in rows {
+                        let id: String = row["id"]
+                        let size: Int64 = max((row["byte_size"] as Int64?) ?? 0, 4096)
+                        selected.append(id)
+                        reclaimedEstimate += size
+                        if reclaimedEstimate >= excess { break }
+                    }
+                    return selected
+                }
+                guard !candidateIDs.isEmpty else { break }
+
+                try dbPool.write { db in
+                    let placeholders = Array(repeating: "?", count: candidateIDs.count).joined(separator: ", ")
+                    try db.execute(
+                        sql: "DELETE FROM clip_items WHERE id IN (\(placeholders))",
+                        arguments: StatementArguments(candidateIDs)
+                    )
+                    totalDeletedItems += db.changesCount
+                }
+
+                let extra = try cleanupOrphanFiles()
+                deletedBlobs += extra.blobs
+                deletedThumbs += extra.thumbnails
+                try reclaimDatabaseSpaceIfNeeded(force: true)
+            }
+        }
+
+        if totalDeletedItems > 0 {
+            try reclaimDatabaseSpaceIfNeeded(force: false)
+        }
+
         return GCReport(
             deletedItemCount: totalDeletedItems,
             deletedBlobCount: deletedBlobs,
@@ -1100,26 +1175,202 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
         )
     }
 
-    public func storageStats() throws -> StorageStats {
-        let (itemCount, pinboardCount) = try dbPool.read { db -> (Int, Int) in
-            let items = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM clip_items") ?? 0
-            let boards = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pinboards") ?? 0
-            return (items, boards)
+    /// Migrates legacy uncompressed TIFF representations to lossless PNG, drops redundant Apple PNG copies,
+    /// losslessly compresses compressible blobs on disk, and reclaims SQLite freelist space.
+    public func compactLegacyStorage() throws -> StorageCompactionReport {
+        let beforeBytes = (try? storageStats().totalBytes) ?? 0
+        var convertedTIFFCount = 0
+        var removedDuplicateRepCount = 0
+
+        // 1. Remove redundant legacy image representations when the same item already stores public.png.
+        let dupRemoved = try dbPool.write { db -> Int in
+            try db.execute(sql: """
+                DELETE FROM clip_representations
+                WHERE uti IN ('Apple PNG pasteboard type', 'public.tiff', 'NeXT TIFF v4.0 pasteboard type', 'NSTIFFPboardType')
+                  AND item_id IN (SELECT DISTINCT item_id FROM clip_representations WHERE uti = 'public.png')
+                """)
+            let count = db.changesCount
+            if count > 0 {
+                try db.execute(sql: """
+                    UPDATE clip_items
+                    SET byte_size = COALESCE((SELECT SUM(byte_size) FROM clip_representations WHERE item_id = clip_items.id), 0)
+                    WHERE id IN (SELECT DISTINCT item_id FROM clip_representations WHERE uti = 'public.png')
+                    """)
+            }
+            return count
+        }
+        removedDuplicateRepCount += dupRemoved
+
+        // 2. Transcode remaining standalone legacy TIFF representations losslessly to PNG.
+        let legacyTIFFs = try dbPool.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT id, item_id, inline_data, blob_hash, byte_size
+                FROM clip_representations
+                WHERE uti IN ('public.tiff', 'NeXT TIFF v4.0 pasteboard type', 'NSTIFFPboardType')
+                """)
         }
 
-        let dbBytes = Self.fileSize(at: databaseURL)
-            + Self.fileSize(at: URL(fileURLWithPath: databaseURL.path + "-wal"))
-            + Self.fileSize(at: URL(fileURLWithPath: databaseURL.path + "-shm"))
-        let blobsBytes = Self.directorySize(at: blobStore.blobsDirectory)
-        let thumbsBytes = Self.directorySize(at: blobStore.thumbnailsDirectory)
+        for row in legacyTIFFs {
+            let repID: Int64 = row["id"]
+            let itemID: String = row["item_id"]
+            let rawData: Data?
+            if let inline: Data = row["inline_data"] {
+                rawData = inline
+            } else if let hash: String = row["blob_hash"] {
+                rawData = try blobStore.readBlob(hash: hash)
+            } else {
+                rawData = nil
+            }
+            guard let tiff = rawData, let png = Self.losslessPNG(fromTIFF: tiff) else { continue }
 
-        return StorageStats(
-            itemCount: itemCount,
-            pinboardCount: pinboardCount,
-            databaseBytes: dbBytes,
-            blobsBytes: blobsBytes,
-            thumbnailsBytes: thumbsBytes
+            let newInline: Data?
+            let newBlobHash: String?
+            if png.count > ClioConstants.inlineDataThresholdBytes {
+                newInline = nil
+                newBlobHash = try blobStore.writeBlob(png)
+            } else {
+                newInline = png
+                newBlobHash = nil
+            }
+            let newSize = Int64(png.count)
+
+            try dbPool.write { db in
+                try db.execute(
+                    sql: """
+                    UPDATE clip_representations
+                    SET uti = 'public.png', inline_data = ?, blob_hash = ?, byte_size = ?
+                    WHERE id = ?
+                    """,
+                    arguments: [newInline, newBlobHash, newSize, repID]
+                )
+                try db.execute(
+                    sql: """
+                    UPDATE clip_items
+                    SET byte_size = COALESCE((SELECT SUM(byte_size) FROM clip_representations WHERE item_id = ?), 0)
+                    WHERE id = ?
+                    """,
+                    arguments: [itemID, itemID]
+                )
+            }
+            convertedTIFFCount += 1
+        }
+
+        // 3. Compress any remaining legacy compressible blobs (large HTML/RTF/text/non-RGB TIFF).
+        let blobCompact = try blobStore.compactExistingBlobs()
+
+        // 4. Clean up orphaned old blobs and reclaim SQLite free pages.
+        _ = try cleanupOrphanFiles()
+        try reclaimDatabaseSpaceIfNeeded(force: false)
+
+        let afterBytes = (try? storageStats().totalBytes) ?? beforeBytes
+        return StorageCompactionReport(
+            convertedTIFFCount: convertedTIFFCount,
+            removedDuplicateRepCount: removedDuplicateRepCount,
+            compressedBlobCount: blobCompact.compressedCount,
+            savedBytes: max(0, beforeBytes - afterBytes)
         )
+    }
+
+    private func reclaimDatabaseSpaceIfNeeded(force: Bool) throws {
+        let freePages = try dbPool.read { db in
+            try Int.fetchOne(db, sql: "PRAGMA freelist_count") ?? 0
+        }
+        // Reclaim once freelist exceeds 512 KB (128 * 4 KB pages), or when forcing under a storage cap.
+        if freePages >= 128 || (force && freePages >= 32) {
+            try dbPool.writeWithoutTransaction { db in
+                try db.execute(sql: "VACUUM")
+                try db.execute(sql: "PRAGMA wal_checkpoint(TRUNCATE)")
+            }
+        } else if force {
+            try dbPool.writeWithoutTransaction { db in
+                try db.execute(sql: "PRAGMA wal_checkpoint(TRUNCATE)")
+            }
+        }
+    }
+
+    private static func losslessPNG(fromTIFF data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) as String? == UTType.tiff.identifier,
+              CGImageSourceGetCount(source) == 1,
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              image.bitsPerComponent == 8, image.colorSpace?.model == .rgb,
+              !image.bitmapInfo.contains(.floatComponents) else { return nil }
+        let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        guard (info?[kCGImagePropertyOrientation] as? Int ?? 1) == 1 else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImageFromSource(dest, source, 0, nil)
+        guard CGImageDestinationFinalize(dest),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return nil }
+        let png = out as Data
+        return png.count < data.count ? png : nil
+    }
+
+    public func storageStats() throws -> StorageStats {
+        let (items, boards, references) = try dbPool.read { db in
+            let items = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM clip_items") ?? 0
+            let boards = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pinboards") ?? 0
+            let references = try Row.fetchAll(db, sql: """
+                SELECT DISTINCT blob_hash, uti FROM clip_representations WHERE blob_hash IS NOT NULL
+                """)
+            return (items, boards, references)
+        }
+
+        // Classify by representation, not by the card. A cross-category hash counts once as other.
+        enum Kind { case image, text, richText, other }
+        var kinds: [String: Kind] = [:]
+        for row in references {
+            let hash: String = row["blob_hash"]
+            let uti: String = row["uti"]
+            let kind: Kind = switch uti {
+            case "public.html", "public.rtf": .richText
+            case "public.utf8-plain-text", "public.url": .text
+            default: ImageTypeSupport.isImageUTI(uti) ? .image : .other
+            }
+            kinds[hash] = (kinds[hash] ?? kind) == kind ? kind : .other
+        }
+
+        // Count allocated blocks, not logical lengths or per-reference byte_size.
+        var seen = Set<ino_t>()
+        func allocated(_ url: URL) throws -> Int64 {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else {
+                if errno == ENOENT { return 0 } // WAL or a file removed during collection
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            guard info.st_mode & S_IFMT == S_IFREG, seen.insert(info.st_ino).inserted else { return 0 }
+            return info.st_blocks * 512
+        }
+
+        var stats = StorageStats(itemCount: items, pinboardCount: boards)
+        stats.mainBytes = try allocated(databaseURL)
+        stats.logBytes = try allocated(URL(fileURLWithPath: databaseURL.path + "-wal"))
+            + allocated(URL(fileURLWithPath: databaseURL.path + "-shm"))
+        let fm = FileManager.default
+        for directory in [blobStore.thumbnailsDirectory, blobStore.blobsDirectory] {
+            var failure: Error?
+            guard let files = fm.enumerator(at: directory, includingPropertiesForKeys: [], errorHandler: { _, error in
+                failure = error
+                return false
+            }) else { throw CocoaError(.fileReadUnknown) }
+            for case let file as URL in files {
+                try Task.checkCancellation()
+                let bytes = try allocated(file)
+                if directory == blobStore.thumbnailsDirectory {
+                    stats.thumbnailsBytes += bytes
+                    continue
+                }
+                let hash = file.deletingPathExtension().lastPathComponent
+                switch kinds[hash] ?? .other {
+                case .image: stats.imageBytes += bytes
+                case .text: stats.textBytes += bytes
+                case .richText: stats.richTextBytes += bytes
+                case .other: stats.otherBytes += bytes
+                }
+            }
+            if let failure { throw failure }
+        }
+        return stats
     }
 
     public func exportBackup(to zipURL: URL) throws {
@@ -1304,22 +1555,6 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
         let deletedBlobs = try blobStore.deleteBlobs(excluding: referencedBlobs)
         let deletedThumbs = try blobStore.deleteThumbnails(excluding: referencedThumbs)
         return (deletedBlobs, deletedThumbs)
-    }
-
-    private static func fileSize(at url: URL) -> Int64 {
-        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
-    }
-
-    private static func directorySize(at url: URL) -> Int64 {
-        let fm = FileManager.default
-        guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
-        var total: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            if let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                total += Int64(size)
-            }
-        }
-        return total
     }
 
     private static func mergeDirectory(from source: URL, to destination: URL) throws {

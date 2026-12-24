@@ -1,17 +1,41 @@
 import Foundation
 
 public struct RetentionPolicy: Codable, Sendable, Equatable {
+    public static let defaultMaxStorageBytes: Int64 = 500 * 1024 * 1024 // 500 MB
+
     /// Maximum number of non-pinned history items to retain. `nil` means unlimited.
     public var maxItemCount: Int?
     /// Maximum age in days for non-pinned history items. `nil` means keep forever.
     public var maxAgeDays: Int?
+    /// Maximum total disk usage in bytes before evicting oldest unpinned items. `nil` means unlimited.
+    public var maxStorageBytes: Int64?
 
-    public init(maxItemCount: Int? = 1000, maxAgeDays: Int? = 30) {
+    public init(
+        maxItemCount: Int? = 1000,
+        maxAgeDays: Int? = 30,
+        maxStorageBytes: Int64? = RetentionPolicy.defaultMaxStorageBytes
+    ) {
         self.maxItemCount = maxItemCount
         self.maxAgeDays = maxAgeDays
+        self.maxStorageBytes = maxStorageBytes
     }
 
-    public static let `default` = RetentionPolicy(maxItemCount: 1000, maxAgeDays: 30)
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.maxItemCount = try c.decodeIfPresent(Int.self, forKey: .maxItemCount)
+        self.maxAgeDays = try c.decodeIfPresent(Int.self, forKey: .maxAgeDays)
+        if c.contains(.maxStorageBytes) {
+            self.maxStorageBytes = try c.decodeIfPresent(Int64.self, forKey: .maxStorageBytes)
+        } else {
+            self.maxStorageBytes = Self.defaultMaxStorageBytes
+        }
+    }
+
+    public static let `default` = RetentionPolicy(
+        maxItemCount: 1000,
+        maxAgeDays: 30,
+        maxStorageBytes: defaultMaxStorageBytes
+    )
 }
 
 public enum PauseDuration: Sendable, Equatable {

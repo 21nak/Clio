@@ -642,8 +642,9 @@ public final class ShelfWindowController: NSObject {
                 pinnedBoardByItemID[item.id] = activeBoard
             }
         } else if !pinboards.isEmpty {
+            let boardsByItemID = (try? storage.pinboardIDsByItemID(forItemIDs: items.map(\.id))) ?? [:]
             for item in items {
-                if let ids = try? storage.pinboardIDs(forItemID: item.id), !ids.isEmpty,
+                if let ids = boardsByItemID[item.id], !ids.isEmpty,
                    let board = pinboards.first(where: { ids.contains($0.id) }) {
                     pinnedBoardByItemID[item.id] = board
                 }

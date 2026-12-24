@@ -184,6 +184,7 @@ final class DependencyContainer {
         let storageRef = self.storage
         let initialDedupPolicy = settingsStore.current.deduplicationPolicy
         DispatchQueue.global(qos: .background).async {
+            _ = try? storageRef.compactLegacyStorage()
             try? storageRef.rebuildDedupKeys(policy: initialDedupPolicy)
         }
 

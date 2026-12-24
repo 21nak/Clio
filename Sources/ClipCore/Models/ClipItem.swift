@@ -251,25 +251,20 @@ public struct PinboardItem: Codable, Sendable, Equatable {
 public struct StorageStats: Sendable, Equatable {
     public let itemCount: Int
     public let pinboardCount: Int
-    public let databaseBytes: Int64
-    public let blobsBytes: Int64
-    public let thumbnailsBytes: Int64
+    public var mainBytes: Int64 = 0
+    public var logBytes: Int64 = 0
+    public var thumbnailsBytes: Int64 = 0
+    public var imageBytes: Int64 = 0
+    public var textBytes: Int64 = 0
+    public var richTextBytes: Int64 = 0
+    public var otherBytes: Int64 = 0
 
-    public var totalBytes: Int64 {
-        databaseBytes + blobsBytes + thumbnailsBytes
-    }
+    public var databaseBytes: Int64 { mainBytes + logBytes }
+    public var blobsBytes: Int64 { imageBytes + textBytes + richTextBytes + otherBytes }
+    public var totalBytes: Int64 { databaseBytes + blobsBytes + thumbnailsBytes }
 
-    public init(
-        itemCount: Int,
-        pinboardCount: Int,
-        databaseBytes: Int64,
-        blobsBytes: Int64,
-        thumbnailsBytes: Int64
-    ) {
+    public init(itemCount: Int, pinboardCount: Int) {
         self.itemCount = itemCount
         self.pinboardCount = pinboardCount
-        self.databaseBytes = databaseBytes
-        self.blobsBytes = blobsBytes
-        self.thumbnailsBytes = thumbnailsBytes
     }
 }
