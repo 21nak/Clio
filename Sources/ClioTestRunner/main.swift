@@ -1584,6 +1584,65 @@ let tests: [(name: String, body: () throws -> Void)] = [
         let dupReps = try db.fetchRepresentations(forItemID: dupItem.id)
         try assertEqual(dupReps.count, 1)
         try assertEqual(dupReps[0].uti, "public.png")
+    }),
+
+    ("Space resilience: ShelfPanel follows active fullscreen Space and rebuilds cleanly after display/wake changes", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try MainActor.assumeIsolated {
+            // 1. Default space behavior uses .moveToActiveSpace + .fullScreenAuxiliary (not sticky .canJoinAllSpaces).
+            let expected = ShelfPanel.defaultCollectionBehavior
+            try assertTrue(expected.contains(.moveToActiveSpace), "Expected .moveToActiveSpace")
+            try assertTrue(expected.contains(.fullScreenAuxiliary), "Expected .fullScreenAuxiliary")
+            try assertTrue(expected.contains(.ignoresCycle), "Expected .ignoresCycle")
+            try assertTrue(!expected.contains(.canJoinAllSpaces), "Must not rely on .canJoinAllSpaces which drifts off fullscreen Spaces")
+
+            // 2. toggle() only hides when panel is both visible AND on the active Space.
+            try assertTrue(ShelfWindowController.shouldHideOnToggle(isVisible: true, isOnActiveSpace: true))
+            try assertTrue(!ShelfWindowController.shouldHideOnToggle(isVisible: true, isOnActiveSpace: false))
+            try assertTrue(!ShelfWindowController.shouldHideOnToggle(isVisible: false, isOnActiveSpace: true))
+            try assertTrue(!ShelfWindowController.shouldHideOnToggle(isVisible: false, isOnActiveSpace: false))
+
+            let executor = PasteExecutor(storage: db, monitor: nil)
+            let shelf = ShelfWindowController(storage: db, pasteExecutor: executor)
+            shelf.setHideFromScreenCapture(false)
+
+            let originalPanel = shelf.shelfPanel
+            let originalContentView = originalPanel.contentView
+            try assertEqual(originalPanel.collectionBehavior, expected)
+            try assertEqual(originalPanel.level, .statusBar)
+            try assertEqual(originalPanel.sharingType, .readOnly)
+            try assertTrue(!shelf.isPendingPanelRebuild)
+
+            // 3. Display reconfiguration marks hidden panel for lazy rebuild on next show.
+            NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            try assertTrue(shelf.isPendingPanelRebuild, "Screen parameter change must mark hidden panel for rebuild")
+
+            // 4. Rebuilding replaces the NSWindow instance while preserving contentView, sharingType, and key callbacks.
+            let targetFrame = NSRect(x: 10, y: 10, width: 1400, height: 308)
+            shelf.rebuildPanel(frame: targetFrame)
+            let rebuiltPanel = shelf.shelfPanel
+            try assertTrue(rebuiltPanel !== originalPanel, "Rebuild must allocate a fresh ShelfPanel instance")
+            try assertTrue(!shelf.isPendingPanelRebuild, "Rebuild must clear pending rebuild flag")
+            try assertTrue(rebuiltPanel.contentView === originalContentView, "Rebuild must preserve rootContent view hierarchy")
+            try assertEqual(rebuiltPanel.sharingType, .readOnly, "Rebuild must preserve hideFromScreenCapture setting")
+            try assertEqual(rebuiltPanel.collectionBehavior, expected)
+            try assertEqual(rebuiltPanel.level, .statusBar)
+            try assertTrue(rebuiltPanel.onKeyDown != nil && rebuiltPanel.onFlagsChanged != nil, "Rebuild must rewire key callbacks")
+            try assertTrue(originalPanel.onKeyDown == nil && originalPanel.onFlagsChanged == nil, "Stale panel callbacks must be detached")
+
+            // 5. Wake notification also schedules lazy rebuild for hidden panel.
+            NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: NSWorkspace.shared)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            try assertTrue(shelf.isPendingPanelRebuild, "Wake notification must mark hidden panel for rebuild")
+
+            // 6. Updating hideFromScreenCapture persists across subsequent rebuilds.
+            shelf.setHideFromScreenCapture(true)
+            shelf.rebuildPanel(frame: targetFrame)
+            try assertEqual(shelf.shelfPanel.sharingType, .none, "Rebuild must preserve updated .none sharingType")
+        }
     })
 ]
 

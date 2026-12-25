@@ -1,6 +1,12 @@
 import AppKit
 
 public final class ShelfPanel: NSPanel {
+    public static let defaultCollectionBehavior: NSWindow.CollectionBehavior = [
+        .moveToActiveSpace,
+        .fullScreenAuxiliary,
+        .ignoresCycle
+    ]
+
     public var onKeyDown: ((NSEvent) -> Bool)?
     public var onFlagsChanged: ((NSEvent.ModifierFlags) -> Void)?
 
@@ -15,13 +21,7 @@ public final class ShelfPanel: NSPanel {
         )
 
         isFloatingPanel = true
-        level = .statusBar
-        collectionBehavior = [
-            .canJoinAllSpaces,
-            .fullScreenAuxiliary,
-            .stationary,
-            .ignoresCycle
-        ]
+        applySpaceConfiguration()
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
@@ -30,6 +30,11 @@ public final class ShelfPanel: NSPanel {
         isReleasedWhenClosed = false
         // Hide shelf from screen recording and screen sharing
         sharingType = .none
+    }
+
+    public func applySpaceConfiguration() {
+        level = .statusBar
+        collectionBehavior = Self.defaultCollectionBehavior
     }
 
     public override var canBecomeKey: Bool { true }

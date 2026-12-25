@@ -1,13 +1,35 @@
 import AppKit
+import os
 
 @MainActor
 public final class ToastHUD {
     public static let shared = ToastHUD()
+    private static let logger = Logger(subsystem: "com.clio.app", category: "ToastHUD")
 
     private var panel: NSPanel?
     private var dismissWorkItem: DispatchWorkItem?
 
     private init() {}
+
+    package var currentPanel: NSPanel? { panel }
+
+    private static func makePanel(frame: NSRect) -> NSPanel {
+        let hudPanel = NSPanel(
+            contentRect: frame,
+            styleMask: [.nonactivatingPanel, .borderless],
+            backing: .buffered,
+            defer: false
+        )
+        hudPanel.isFloatingPanel = true
+        hudPanel.level = .statusBar
+        hudPanel.collectionBehavior = ShelfPanel.defaultCollectionBehavior
+        hudPanel.isOpaque = false
+        hudPanel.backgroundColor = .clear
+        hudPanel.hasShadow = true
+        hudPanel.ignoresMouseEvents = true
+        hudPanel.sharingType = .none
+        return hudPanel
+    }
 
     public func show(message: String, duration: TimeInterval = 2.4) {
         dismissWorkItem?.cancel()
@@ -26,25 +48,14 @@ public final class ToastHUD {
         let originY = screen.visibleFrame.minY + 60
         let frame = NSRect(x: originX, y: originY, width: width, height: height)
 
-        let hudPanel: NSPanel
+        var hudPanel: NSPanel
         if let existing = panel {
             hudPanel = existing
             hudPanel.setFrame(frame, display: true)
-        } else {
-            hudPanel = NSPanel(
-                contentRect: frame,
-                styleMask: [.nonactivatingPanel, .borderless],
-                backing: .buffered,
-                defer: false
-            )
-            hudPanel.isFloatingPanel = true
             hudPanel.level = .statusBar
-            hudPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-            hudPanel.isOpaque = false
-            hudPanel.backgroundColor = .clear
-            hudPanel.hasShadow = true
-            hudPanel.ignoresMouseEvents = true
-            hudPanel.sharingType = .none
+            hudPanel.collectionBehavior = ShelfPanel.defaultCollectionBehavior
+        } else {
+            hudPanel = Self.makePanel(frame: frame)
             panel = hudPanel
         }
 
@@ -74,19 +85,34 @@ public final class ToastHUD {
         hudPanel.alphaValue = 0
         hudPanel.orderFrontRegardless()
 
+        if !hudPanel.isOnActiveSpace {
+            Self.logger.warning("ToastHUD detached from active Space after orderFrontRegardless; rebuilding window")
+            hudPanel.orderOut(nil)
+            hudPanel.contentView = NSView()
+            hudPanel.close()
+            let fresh = Self.makePanel(frame: frame)
+            fresh.contentView = visualEffect
+            fresh.alphaValue = 0
+            panel = fresh
+            hudPanel = fresh
+            hudPanel.orderFrontRegardless()
+        }
+
+        let activePanel = hudPanel
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
-            hudPanel.animator().alphaValue = 1
+            activePanel.animator().alphaValue = 1
         }
 
         let workItem = DispatchWorkItem { [weak self] in
-            guard let self, let panel = self.panel else { return }
+            guard let self, self.panel === activePanel else { return }
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.25
-                panel.animator().alphaValue = 0
+                activePanel.animator().alphaValue = 0
             }, completionHandler: {
                 Task { @MainActor in
-                    panel.orderOut(nil)
+                    guard self.panel === activePanel else { return }
+                    activePanel.orderOut(nil)
                 }
             })
         }
