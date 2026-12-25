@@ -1,8 +1,11 @@
 import Carbon.HIToolbox
 import Foundation
+import os
 
 @MainActor
 public final class GlobalHotKeyManager {
+    private static let logger = Logger(subsystem: "com.clio.app", category: "HotKey")
+
     nonisolated(unsafe) private var hotKeyRef: EventHotKeyRef?
     nonisolated(unsafe) private var eventHandlerRef: EventHandlerRef?
     private var onTrigger: (@MainActor () -> Void)?
@@ -70,7 +73,10 @@ public final class GlobalHotKeyManager {
             &eventHandlerRef
         )
 
-        guard installStatus == noErr else { return false }
+        guard installStatus == noErr else {
+            Self.logger.error("InstallEventHandler failed with OSStatus \(installStatus)")
+            return false
+        }
 
         let hkID = EventHotKeyID(signature: Self.signature, id: Self.hotKeyID)
         let regStatus = RegisterEventHotKey(
@@ -81,6 +87,9 @@ public final class GlobalHotKeyManager {
             0,
             &hotKeyRef
         )
+        if regStatus != noErr {
+            Self.logger.error("RegisterEventHotKey failed for keyCode=\(keyCode) modifiers=0x\(String(modifiers, radix: 16), privacy: .public) with OSStatus \(regStatus)")
+        }
         return regStatus == noErr
     }
 

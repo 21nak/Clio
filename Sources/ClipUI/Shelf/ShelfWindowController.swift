@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import ClipCapture
 import ClipCore
 import Foundation
+import os
 import QuartzCore
 
 /// Supports native trackpad horizontal inertia AND translates standard vertical mouse-wheel scrolling to horizontal.
@@ -33,7 +34,10 @@ public final class ShelfWindowController: NSObject {
     public var onTogglePause: (() -> Void)?
     public var isMonitoringPaused: (() -> Bool)?
 
-    private let panel: ShelfPanel
+    private static let logger = Logger(subsystem: "com.clio.app", category: "Shelf")
+
+    private var panel: ShelfPanel
+    private let rootContent = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 308))
     private let shelfGlass = GlassSurfaceView(variant: .shelfClear, cornerRadius: 24)
     private let toolbarGlassHost = GlassContainerHost(spacing: 8)
     private let topBarView = NSView()
@@ -80,12 +84,18 @@ public final class ShelfWindowController: NSObject {
     private var previousFrontmostApp: NSRunningApplication?
     private var globalMouseMonitor: Any?
     private var localKeyMonitor: Any?
+    private var hideFromScreenCapture: Bool = true
+    private var needsPanelRebuild: Bool = false
+    nonisolated(unsafe) private var appObservers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
 
     private let panelHeight: CGFloat = 308
     private let floatingInset: CGFloat = 10
     private static let strongEaseOut = CAMediaTimingFunction(controlPoints: 0.23, 1.0, 0.32, 1.0)
 
     public var isVisible: Bool { panel.isVisible }
+    package var shelfPanel: ShelfPanel { panel }
+    package var isPendingPanelRebuild: Bool { needsPanelRebuild }
 
     public init(storage: any ClipStorageProtocol, pasteExecutor: PasteExecutor) {
         self.storage = storage
@@ -96,14 +106,25 @@ public final class ShelfWindowController: NSObject {
         setupUI()
         setupPinboardCallbacks()
         setupKeyHandling()
+        setupSystemObservers()
+    }
+
+    deinit {
+        for observer in appObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
     }
 
     public func setHideFromScreenCapture(_ hide: Bool) {
+        hideFromScreenCapture = hide
         panel.sharingType = hide ? .none : .readOnly
     }
 
     private func setupUI() {
-        let rootContent = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: panelHeight))
+        rootContent.frame = NSRect(x: 0, y: 0, width: 1200, height: panelHeight)
         rootContent.autoresizingMask = [.width, .height]
         panel.contentView = rootContent
 
@@ -330,6 +351,62 @@ public final class ShelfWindowController: NSObject {
         }
     }
 
+    private func setupSystemObservers() {
+        let screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleDisplayOrWakeChange(reason: "didChangeScreenParameters")
+            }
+        }
+        appObservers.append(screenObserver)
+
+        let wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleDisplayOrWakeChange(reason: "didWake")
+            }
+        }
+        workspaceObservers.append(wakeObserver)
+    }
+
+    private func handleDisplayOrWakeChange(reason: String) {
+        if panel.isVisible {
+            panel.applySpaceConfiguration()
+            if !panel.isOnActiveSpace {
+                Self.logger.notice("ShelfPanel detached after \(reason, privacy: .public) while visible; rebuilding")
+                let frame = panel.frame
+                rebuildPanel(frame: frame)
+                panel.orderFrontRegardless()
+                panel.makeKey()
+            }
+        } else {
+            needsPanelRebuild = true
+        }
+    }
+
+    package func rebuildPanel(frame: NSRect) {
+        let oldPanel = panel
+        oldPanel.onKeyDown = nil
+        oldPanel.onFlagsChanged = nil
+        oldPanel.orderOut(nil)
+        oldPanel.contentView = NSView()
+        oldPanel.close()
+
+        let freshPanel = ShelfPanel(contentRect: frame)
+        freshPanel.sharingType = hideFromScreenCapture ? .none : .readOnly
+        rootContent.frame = NSRect(origin: .zero, size: frame.size)
+        freshPanel.contentView = rootContent
+        self.panel = freshPanel
+        self.needsPanelRebuild = false
+        setupKeyHandling()
+    }
+
     private func updateVisibleShortcutHints() {
         for case let card as ClipCardViewItem in collectionView.visibleItems() {
             card.setShortcutHintVisible(isCommandHeld)
@@ -500,8 +577,12 @@ public final class ShelfWindowController: NSObject {
 
     // MARK: - Show / Hide / Toggle
 
+    package static func shouldHideOnToggle(isVisible: Bool, isOnActiveSpace: Bool) -> Bool {
+        isVisible && isOnActiveSpace
+    }
+
     public func toggle() {
-        if panel.isVisible {
+        if Self.shouldHideOnToggle(isVisible: panel.isVisible, isOnActiveSpace: panel.isOnActiveSpace) {
             hide(restoreFocus: true)
         } else {
             show()
@@ -563,12 +644,36 @@ public final class ShelfWindowController: NSObject {
             height: finalFrame.height
         )
 
-        panel.setFrame(startFrame, display: false)
+        if needsPanelRebuild {
+            Self.logger.notice("Rebuilding ShelfPanel after display/wake transition")
+            rebuildPanel(frame: startFrame)
+        } else {
+            if panel.isVisible && !panel.isOnActiveSpace {
+                panel.orderOut(nil)
+            }
+            panel.setFrame(startFrame, display: false)
+        }
         panel.alphaValue = 0
+        panel.applySpaceConfiguration()
 
-        // Activate accessory app + makeKeyAndOrderFront so Space / Enter / Cmd+F / IME are 100% received
+        // Order onto the active Space (including native fullscreen Spaces) before activating,
+        // so AppKit binds key-window focus to the current Space rather than a background Desktop Space.
+        panel.orderFrontRegardless()
+
+        if !panel.isOnActiveSpace {
+            Self.logger.warning("ShelfPanel detached from active Space after orderFrontRegardless; rebuilding window")
+            rebuildPanel(frame: startFrame)
+            panel.alphaValue = 0
+            panel.applySpaceConfiguration()
+            panel.orderFrontRegardless()
+            if !panel.isOnActiveSpace {
+                Self.logger.error("ShelfPanel remains off active Space after rebuild")
+            }
+        }
+
+        // Activate accessory app + makeKey so Space / Enter / Cmd+F / IME are 100% received
         NSApplication.shared.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        panel.makeKey()
         panel.makeFirstResponder(collectionView)
 
         NSAnimationContext.runAnimationGroup { ctx in
@@ -587,7 +692,8 @@ public final class ShelfWindowController: NSObject {
         isCommandHeld = false
         guard panel.isVisible else { return }
 
-        let currentFrame = panel.frame
+        let hidingPanel = panel
+        let currentFrame = hidingPanel.frame
         let endFrame = NSRect(
             x: currentFrame.minX,
             y: currentFrame.minY - 18,
@@ -598,12 +704,12 @@ public final class ShelfWindowController: NSObject {
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.15
             ctx.timingFunction = Self.strongEaseOut
-            panel.animator().setFrame(endFrame, display: true)
-            panel.animator().alphaValue = 0
+            hidingPanel.animator().setFrame(endFrame, display: true)
+            hidingPanel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             Task { @MainActor in
-                guard let self, self.panel.alphaValue < 0.05 else { return }
-                self.panel.orderOut(nil)
+                guard let self, self.panel === hidingPanel, hidingPanel.alphaValue < 0.05 else { return }
+                hidingPanel.orderOut(nil)
                 if restoreFocus {
                     self.previousFrontmostApp?.activate()
                 }

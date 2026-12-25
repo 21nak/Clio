@@ -5,9 +5,11 @@ import ClipEnrichment
 import ClipStorage
 import ClipUI
 import Foundation
+import os
 
 @MainActor
 final class DependencyContainer {
+    private static let logger = Logger(subsystem: "com.clio.app", category: "App")
     let settingsStore: SettingsStore
     let storage: DatabaseManager
     let privacyGuard: PrivacyGuard
@@ -153,8 +155,11 @@ final class DependencyContainer {
 
     private func registerHotKey() {
         let combo = settingsStore.current.toggleShelfHotKey
-        hotKeyManager.register(keyCode: combo.keyCode, modifiers: combo.carbonModifiers) { [weak shelfController] in
+        let registered = hotKeyManager.register(keyCode: combo.keyCode, modifiers: combo.carbonModifiers) { [weak shelfController] in
             shelfController?.toggle()
+        }
+        if !registered {
+            Self.logger.error("Failed to register global hotkey \(combo.displayString, privacy: .public) (keyCode=\(combo.keyCode), modifiers=0x\(String(combo.carbonModifiers, radix: 16), privacy: .public))")
         }
     }
 
