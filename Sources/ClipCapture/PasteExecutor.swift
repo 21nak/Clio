@@ -104,7 +104,12 @@ public final class PasteExecutor: @unchecked Sendable {
         do {
             try writeToPasteboard(item: item, mode: mode)
             if moveToTopOnPaste {
-                try? storage.touchItem(id: item.id, at: Date().timeIntervalSince1970)
+                let storageRef = self.storage
+                let itemID = item.id
+                let now = Date().timeIntervalSince1970
+                DispatchQueue.global(qos: .utility).async {
+                    try? storageRef.touchItem(id: itemID, at: now)
+                }
             }
         } catch {
             completion?(.failed(error.localizedDescription))
@@ -220,8 +225,8 @@ public final class PasteExecutor: @unchecked Sendable {
 
         switch mode {
         case .plainText:
-            let text = item.plainText ?? item.title
-            pb.setString(text, forType: .string)
+            let fullText = (try? storage.fetchClip(id: item.id))?.plainText ?? item.plainText ?? item.title
+            pb.setString(fullText, forType: .string)
             pb.setData(Data([1]), forType: internalType)
 
         case .originalFormat:
@@ -259,7 +264,7 @@ public final class PasteExecutor: @unchecked Sendable {
                 if wroteAny {
                     ClipboardImage.offerTIFF(on: pbItem)
                     pb.writeObjects([pbItem])
-                } else if let text = item.plainText {
+                } else if let text = (try? storage.fetchClip(id: item.id))?.plainText ?? item.plainText {
                     pb.setString(text, forType: .string)
                     pb.setData(Data([1]), forType: internalType)
                 }
@@ -275,7 +280,7 @@ public final class PasteExecutor: @unchecked Sendable {
                 }
                 pbItem.setData(Data([1]), forType: internalType)
                 pb.writeObjects([pbItem])
-            } else if let text = item.plainText {
+            } else if let text = (try? storage.fetchClip(id: item.id))?.plainText ?? item.plainText {
                 pb.setString(text, forType: .string)
                 pb.setData(Data([1]), forType: internalType)
             }

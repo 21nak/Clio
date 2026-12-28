@@ -3,6 +3,7 @@ import ClipCapture
 import ClipCore
 import Foundation
 import ImageIO
+import UniformTypeIdentifiers
 
 private final class CardRootView: NSView {
     var onContextMenu: ((NSEvent) -> NSMenu?)?
@@ -80,6 +81,70 @@ private final class CheckerboardView: NSView {
 
 public final class ClipCardViewItem: NSCollectionViewItem {
     public static let identifier = NSUserInterfaceItemIdentifier("ClipCardViewItem")
+
+    private nonisolated(unsafe) static let thumbnailCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 250
+        cache.totalCostLimit = 64 * 1024 * 1024
+        return cache
+    }()
+
+    private nonisolated(unsafe) static let fileIconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 200
+        return cache
+    }()
+
+    private nonisolated(unsafe) static let extensionIconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 100
+        return cache
+    }()
+
+    /// Dedicated bounded queue for local Clio thumbnails & app icon lookup (never starved by slow external file paths).
+    private static let mediaQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.clio.shelf.media"
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = 4
+        return q
+    }()
+
+    /// Isolated queue for probing arbitrary user file paths (SMB / iCloud / FUSE / external volumes).
+    private static let fileProbeQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.clio.shelf.fileprobe"
+        q.qualityOfService = .utility
+        q.maxConcurrentOperationCount = 3
+        return q
+    }()
+
+    private static let monthDayFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "M月d日"
+        return fmt
+    }()
+
+    /// Caps text handed to AppKit's 8-line NSTextField in O(maxCharacters) time so multi-MB payloads
+    /// never freeze the main thread inside CoreText layout.
+    package static func previewText(from rawText: String, maxCharacters: Int = 1000, maxLines: Int = 12) -> String {
+        guard rawText.utf8.count > maxCharacters else { return rawText }
+        var idx = rawText.startIndex
+        var chars = 0
+        var lines = 1
+        while idx < rawText.endIndex && chars < maxCharacters {
+            if rawText[idx].isNewline {
+                lines += 1
+                if lines > maxLines { break }
+            }
+            idx = rawText.index(after: idx)
+            chars += 1
+        }
+        if idx == rawText.endIndex {
+            return rawText
+        }
+        return String(rawText[..<idx]) + "…"
+    }
 
     private static let cardSurfaceColor = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -596,6 +661,11 @@ public final class ClipCardViewItem: NSCollectionViewItem {
 
     public override func prepareForReuse() {
         super.prepareForReuse()
+        currentItemID = nil
+        imagePreviewView.image = nil
+        fileImagePreviewView.image = nil
+        fileIconView.image = nil
+        linkThumbView.image = nil
         resetPasteAnimationState()
     }
 
@@ -842,19 +912,31 @@ public final class ClipCardViewItem: NSCollectionViewItem {
             } else {
                 timeLabel.stringValue = relTime
             }
-            let liveHex = AppIconColorExtractor.shared.dominantAccentHex(forBundleID: item.sourceBundleID)
-            let headerColor = Self.color(fromHex: liveHex ?? meta.sourceAccentHex) ?? NSColor(srgbRed: 0.478, green: 0.478, blue: 0.502, alpha: 1.0)
-            headerView.layer?.backgroundColor = headerColor.cgColor
-            let textColor = Self.contrastingTextColor(for: headerColor)
-            typeLabel.textColor = textColor
-            timeLabel.textColor = textColor.withAlphaComponent(0.84)
 
-            if let appIcon = AppIconColorExtractor.shared.icon(forBundleID: item.sourceBundleID) {
-                appIconView.image = appIcon
-                appIconView.contentTintColor = nil
-            } else {
-                appIconView.image = NSImage(systemSymbolName: item.contentType.symbolName, accessibilityDescription: nil)
-                appIconView.contentTintColor = textColor
+            let cachedHex = AppIconColorExtractor.shared.cachedDominantAccentHex(forBundleID: item.sourceBundleID)
+            let initialHex = cachedHex.found ? (cachedHex.hex ?? meta.sourceAccentHex) : meta.sourceAccentHex
+            let headerColor = Self.color(fromHex: initialHex) ?? NSColor(srgbRed: 0.478, green: 0.478, blue: 0.502, alpha: 1.0)
+            let textColor = Self.contrastingTextColor(for: headerColor)
+            applyHistoryHeaderColors(headerColor, textColor: textColor)
+
+            let cachedIcon = AppIconColorExtractor.shared.cachedIcon(forBundleID: item.sourceBundleID)
+            applyHistoryAppIcon(cachedIcon.found ? cachedIcon.icon : nil, contentType: item.contentType, fallbackTint: textColor)
+
+            if let bundleID = item.sourceBundleID, (!cachedIcon.found || !cachedHex.found) {
+                let expectedID = item.id
+                let contentType = item.contentType
+                let storedAccentHex = meta.sourceAccentHex
+                Self.mediaQueue.addOperation { [weak self] in
+                    let resolvedIcon = AppIconColorExtractor.shared.icon(forBundleID: bundleID)
+                    let resolvedHex = AppIconColorExtractor.shared.dominantAccentHex(forBundleID: bundleID, icon: resolvedIcon)
+                    DispatchQueue.main.async {
+                        guard let self, self.currentItemID == expectedID, !self.appIconBadge.isHidden else { return }
+                        let finalColor = Self.color(fromHex: resolvedHex ?? storedAccentHex) ?? NSColor(srgbRed: 0.478, green: 0.478, blue: 0.502, alpha: 1.0)
+                        let finalTextColor = Self.contrastingTextColor(for: finalColor)
+                        self.applyHistoryHeaderColors(finalColor, textColor: finalTextColor)
+                        self.applyHistoryAppIcon(resolvedIcon, contentType: contentType, fallbackTint: finalTextColor)
+                    }
+                }
             }
         }
 
@@ -878,10 +960,11 @@ public final class ClipCardViewItem: NSCollectionViewItem {
             textPreviewLabel.isHidden = false
             bottomMetaLabel.isHidden = false
             let rawText = item.plainText ?? item.title
+            let preview = Self.previewText(from: rawText)
             let font: NSFont = item.contentType == .code
                 ? .monospacedSystemFont(ofSize: 11.5, weight: .regular)
                 : .systemFont(ofSize: 12.5, weight: .regular)
-            textPreviewLabel.attributedStringValue = Self.styledBodyText(rawText, font: font)
+            textPreviewLabel.attributedStringValue = Self.styledBodyText(preview, font: font)
             let count = meta.charCount ?? rawText.count
             bottomMetaLabel.stringValue = "\(count) 个字符"
 
@@ -910,41 +993,50 @@ public final class ClipCardViewItem: NSCollectionViewItem {
             let expectedID = item.id
             let thumbPath = item.thumbnailPath
             let fallbackFilePath = meta.filePaths?.first
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                var loadedImage: NSImage?
-                // 1. Try fast pre-generated 480px thumbnail first
-                if let thumbPath {
-                    let url = storage.thumbnailURL(for: thumbPath)
-                    loadedImage = NSImage(contentsOf: url)
-                }
-                // 2. Fallback: load directly from stored image representations (PNG / JPEG / WebP / HEIC / GIF / TIFF / ...)
-                if loadedImage == nil, let reps = try? storage.fetchRepresentations(forItemID: expectedID) {
-                    for uti in ImageTypeSupport.preferredImageUTIs {
-                        if let rep = reps.first(where: { $0.uti == uti }),
+            let cacheKey = thumbPath ?? "item:\(expectedID)"
+
+            if let cached = Self.thumbnailCache.object(forKey: cacheKey as NSString) {
+                imagePreviewView.image = cached
+            } else {
+                Self.mediaQueue.addOperation { [weak self] in
+                    var loadedImage: NSImage?
+                    // 1. Try fast pre-generated 480px thumbnail first (eagerly decoded off main thread)
+                    if let thumbPath {
+                        let url = storage.thumbnailURL(for: thumbPath)
+                        loadedImage = Self.decodedImage(fromFileURL: url)
+                    }
+                    // 2. Fallback: load directly from stored image representations (PNG / JPEG / WebP / HEIC / GIF / TIFF / ...)
+                    if loadedImage == nil, let reps = try? storage.fetchRepresentations(forItemID: expectedID) {
+                        for uti in ImageTypeSupport.preferredImageUTIs {
+                            if let rep = reps.first(where: { $0.uti == uti }),
+                               let data = try? storage.loadRepresentationData(rep),
+                               let img = Self.downsampledImage(from: data, maxPixelSize: 480) ?? NSImage(data: data) {
+                                loadedImage = img
+                                break
+                            }
+                        }
+                        if loadedImage == nil,
+                           let rep = reps.first(where: { ImageTypeSupport.isImageUTI($0.uti) }),
                            let data = try? storage.loadRepresentationData(rep),
                            let img = Self.downsampledImage(from: data, maxPixelSize: 480) ?? NSImage(data: data) {
                             loadedImage = img
-                            break
                         }
                     }
+                    // 3. Fallback: single local image file classified as `.image` (e.g. migrated or copied from Finder)
                     if loadedImage == nil,
-                       let rep = reps.first(where: { ImageTypeSupport.isImageUTI($0.uti) }),
-                       let data = try? storage.loadRepresentationData(rep),
-                       let img = Self.downsampledImage(from: data, maxPixelSize: 480) ?? NSImage(data: data) {
-                        loadedImage = img
+                       let fallbackFilePath,
+                       ImageTypeSupport.isImageFilePath(fallbackFilePath),
+                       FileManager.default.fileExists(atPath: fallbackFilePath) {
+                        let url = URL(fileURLWithPath: fallbackFilePath)
+                        loadedImage = Self.downsampledImage(fromFileURL: url, maxPixelSize: 480) ?? Self.decodedImage(fromFileURL: url)
                     }
-                }
-                // 3. Fallback: single local image file classified as `.image` (e.g. migrated or copied from Finder)
-                if loadedImage == nil,
-                   let fallbackFilePath,
-                   ImageTypeSupport.isImageFilePath(fallbackFilePath),
-                   FileManager.default.fileExists(atPath: fallbackFilePath) {
-                    let url = URL(fileURLWithPath: fallbackFilePath)
-                    loadedImage = Self.downsampledImage(fromFileURL: url, maxPixelSize: 480) ?? NSImage(contentsOf: url)
-                }
-                DispatchQueue.main.async {
-                    guard let self, self.currentItemID == expectedID else { return }
-                    self.imagePreviewView.image = loadedImage
+                    if let loadedImage {
+                        Self.cacheThumbnail(loadedImage, forKey: cacheKey)
+                    }
+                    DispatchQueue.main.async {
+                        guard let self, self.currentItemID == expectedID else { return }
+                        self.imagePreviewView.image = loadedImage
+                    }
                 }
             }
 
@@ -967,45 +1059,85 @@ public final class ClipCardViewItem: NSCollectionViewItem {
                 fileIconView.image = NSImage(systemSymbolName: "doc", accessibilityDescription: nil)
                 fileNameLabel.stringValue = item.title
             } else if paths.count == 1,
-               let singlePath = paths.first,
-               Self.isImageFilePath(singlePath),
-               FileManager.default.fileExists(atPath: singlePath) {
-                // Show real thumbnail preview + filename & pixel dimensions for local image files (e.g. CleanShot)
-                fileImagePreviewView.isHidden = false
+                      let singlePath = paths.first,
+                      Self.isImageFilePath(singlePath) {
+                // Never stat/decode arbitrary user file paths synchronously on the main thread (SMB/iCloud/FUSE can hang 30-60s).
                 let url = URL(fileURLWithPath: singlePath)
                 let fileName = url.lastPathComponent
                 fileNameLabel.stringValue = fileName
 
-                let expectedID = item.id
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    let img = Self.downsampledImage(fromFileURL: url, maxPixelSize: 480) ?? NSImage(contentsOf: url)
-                    var dimText: String?
-                    if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-                       let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-                       let pw = props[kCGImagePropertyPixelWidth] as? Int,
-                       let ph = props[kCGImagePropertyPixelHeight] as? Int,
-                       pw > 0, ph > 0 {
-                        dimText = "\(fileName) · \(pw) × \(ph)"
-                    }
-                    DispatchQueue.main.async {
-                        guard let self, self.currentItemID == expectedID else { return }
-                        if let img {
-                            self.fileImagePreviewView.image = img
-                            if let dimText {
-                                self.fileNameLabel.stringValue = dimText
+                let thumbKey = "file:\(singlePath)"
+                if let cachedThumb = Self.thumbnailCache.object(forKey: thumbKey as NSString) {
+                    fileImagePreviewView.isHidden = false
+                    fileImagePreviewView.image = cachedThumb
+                } else {
+                    fileIconView.isHidden = false
+                    fileIconView.image = Self.fileIconCache.object(forKey: singlePath as NSString)
+                        ?? Self.placeholderIcon(forFilePath: singlePath)
+                    let expectedID = item.id
+                    Self.fileProbeQueue.addOperation { [weak self] in
+                        var img: NSImage?
+                        var dimText: String?
+                        var fallbackIcon: NSImage?
+                        if FileManager.default.fileExists(atPath: singlePath) {
+                            img = Self.downsampledImage(fromFileURL: url, maxPixelSize: 480) ?? Self.decodedImage(fromFileURL: url)
+                            if let img {
+                                Self.cacheThumbnail(img, forKey: thumbKey)
+                                if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                                   let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                                   let pw = props[kCGImagePropertyPixelWidth] as? Int,
+                                   let ph = props[kCGImagePropertyPixelHeight] as? Int,
+                                   pw > 0, ph > 0 {
+                                    dimText = "\(fileName) · \(pw) × \(ph)"
+                                }
+                            } else {
+                                fallbackIcon = NSWorkspace.shared.icon(forFile: singlePath)
+                                if let fallbackIcon {
+                                    Self.fileIconCache.setObject(fallbackIcon, forKey: singlePath as NSString)
+                                }
                             }
-                        } else {
-                            self.fileImagePreviewView.isHidden = true
-                            self.fileIconView.isHidden = false
-                            self.fileIconView.image = NSWorkspace.shared.icon(forFile: singlePath)
+                        }
+                        DispatchQueue.main.async {
+                            guard let self, self.currentItemID == expectedID else { return }
+                            if let img {
+                                self.fileIconView.isHidden = true
+                                self.fileImagePreviewView.isHidden = false
+                                self.fileImagePreviewView.image = img
+                                if let dimText {
+                                    self.fileNameLabel.stringValue = dimText
+                                }
+                            } else if let fallbackIcon {
+                                self.fileImagePreviewView.isHidden = true
+                                self.fileIconView.isHidden = false
+                                self.fileIconView.image = fallbackIcon
+                            }
                         }
                     }
                 }
             } else {
                 fileIconView.isHidden = false
                 if let firstPath = paths.first {
-                    fileIconView.image = NSWorkspace.shared.icon(forFile: firstPath)
                     fileNameLabel.stringValue = URL(fileURLWithPath: firstPath).lastPathComponent
+                    if let cachedIcon = Self.fileIconCache.object(forKey: firstPath as NSString) {
+                        fileIconView.image = cachedIcon
+                    } else {
+                        let placeholder = Self.placeholderIcon(forFilePath: firstPath)
+                        fileIconView.image = placeholder
+                        let expectedID = item.id
+                        Self.fileProbeQueue.addOperation { [weak self] in
+                            let resolved: NSImage
+                            if FileManager.default.fileExists(atPath: firstPath) {
+                                resolved = NSWorkspace.shared.icon(forFile: firstPath)
+                            } else {
+                                resolved = placeholder
+                            }
+                            Self.fileIconCache.setObject(resolved, forKey: firstPath as NSString)
+                            DispatchQueue.main.async {
+                                guard let self, self.currentItemID == expectedID else { return }
+                                self.fileIconView.image = resolved
+                            }
+                        }
+                    }
                 } else {
                     fileIconView.image = NSImage(systemSymbolName: "doc", accessibilityDescription: nil)
                     fileNameLabel.stringValue = item.title
@@ -1018,13 +1150,21 @@ public final class ClipCardViewItem: NSCollectionViewItem {
                 linkOGContainer.isHidden = false
                 linkTitleLabel.stringValue = meta.linkTitle ?? meta.linkDomain ?? item.title
                 linkURLLabel.stringValue = displayURL
-                let url = storage.thumbnailURL(for: thumbPath)
-                let expectedID = item.id
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    let img = NSImage(contentsOf: url)
-                    DispatchQueue.main.async {
-                        guard let self, self.currentItemID == expectedID else { return }
-                        self.linkThumbView.image = img
+                let cacheKey = "link:\(thumbPath)"
+                if let cached = Self.thumbnailCache.object(forKey: cacheKey as NSString) {
+                    linkThumbView.image = cached
+                } else {
+                    let url = storage.thumbnailURL(for: thumbPath)
+                    let expectedID = item.id
+                    Self.mediaQueue.addOperation { [weak self] in
+                        let img = Self.decodedImage(fromFileURL: url)
+                        if let img {
+                            Self.cacheThumbnail(img, forKey: cacheKey)
+                        }
+                        DispatchQueue.main.async {
+                            guard let self, self.currentItemID == expectedID else { return }
+                            self.linkThumbView.image = img
+                        }
                     }
                 }
             } else {
@@ -1046,6 +1186,53 @@ public final class ClipCardViewItem: NSCollectionViewItem {
     }
 
     // MARK: - Image & Typography Helpers
+
+    private func applyHistoryHeaderColors(_ headerColor: NSColor, textColor: NSColor) {
+        headerView.layer?.backgroundColor = headerColor.cgColor
+        typeLabel.textColor = textColor
+        timeLabel.textColor = textColor.withAlphaComponent(0.84)
+    }
+
+    private func applyHistoryAppIcon(_ appIcon: NSImage?, contentType: ContentType, fallbackTint: NSColor) {
+        if let appIcon {
+            appIconView.image = appIcon
+            appIconView.contentTintColor = nil
+        } else {
+            appIconView.image = NSImage(systemSymbolName: contentType.symbolName, accessibilityDescription: nil)
+            appIconView.contentTintColor = fallbackTint
+        }
+    }
+
+    /// Pure UTI-based placeholder icon cached by extension — zero filesystem `stat()` or volume access.
+    private static func placeholderIcon(forFilePath path: String) -> NSImage {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        let key = (ext.isEmpty ? "__generic__" : ext) as NSString
+        if let cached = extensionIconCache.object(forKey: key) {
+            return cached
+        }
+        let type = ext.isEmpty ? UTType.item : (UTType(filenameExtension: ext) ?? .item)
+        let icon = NSWorkspace.shared.icon(for: type)
+        extensionIconCache.setObject(icon, forKey: key)
+        return icon
+    }
+
+    nonisolated private static func cacheThumbnail(_ image: NSImage, forKey key: String) {
+        let cost = max(1, Int(image.size.width * image.size.height * 4))
+        thumbnailCache.setObject(image, forKey: key as NSString, cost: cost)
+    }
+
+    /// Eagerly decodes small pre-generated thumbnails off the main thread so CoreAnimation commit does zero JPEG work.
+    nonisolated private static func decodedImage(fromFileURL url: URL) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCache: true
+        ]
+        if let cgImage = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) {
+            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        }
+        return NSImage(contentsOf: url)
+    }
 
     private static func isImageFilePath(_ path: String) -> Bool {
         ImageTypeSupport.isImageFilePath(path)
@@ -1089,7 +1276,8 @@ public final class ClipCardViewItem: NSCollectionViewItem {
     }
 
     private static func cleanDisplayURL(_ raw: String) -> String {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bounded = raw.utf8.count > 1024 ? String(raw.prefix(1024)) : raw
+        var s = bounded.trimmingCharacters(in: .whitespacesAndNewlines)
         for prefix in ["https://www.", "http://www.", "https://", "http://"] {
             if s.lowercased().hasPrefix(prefix) {
                 s = String(s.dropFirst(prefix.count))
@@ -1108,9 +1296,7 @@ public final class ClipCardViewItem: NSCollectionViewItem {
         if delta < 86400 { return "\(Int(delta / 3600))小时前" }
         let days = Int(delta / 86400)
         if days <= 7 { return "\(days)天前" }
-        let fmt = DateFormatter()
-        fmt.dateFormat = "M月d日"
-        return fmt.string(from: Date(timeIntervalSince1970: timestamp))
+        return monthDayFormatter.string(from: Date(timeIntervalSince1970: timestamp))
     }
 
     private static func color(fromHex hex: String?) -> NSColor? {

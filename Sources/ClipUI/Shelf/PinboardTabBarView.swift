@@ -703,13 +703,13 @@ public final class PinboardTabBarView: NSView, NSPopoverDelegate {
     }
 
     /// Zero-flicker in-place selection update with Apple-style sliding pill indicator.
-    public func updateSelection(selectedPinboardID: String?) {
+    public func updateSelection(selectedPinboardID: String?, animated: Bool = true) {
         selectedBoardID = selectedPinboardID
         for btn in tabButtons {
             btn.isSelectedTab = (btn.pinboard?.id == selectedPinboardID)
         }
         layoutSubtreeIfNeeded()
-        moveSelectionIndicator(animated: true)
+        moveSelectionIndicator(animated: animated)
     }
 
     public func promptCreatePinboard(onCreated: ((String, String) -> Void)? = nil) {

@@ -68,6 +68,8 @@ public protocol ClipStorageProtocol: Sendable {
     func upsertClip(_ payload: NewClipPayload, policy: DeduplicationPolicy) throws -> UpsertResult
     func fetchHistory(limit: Int, offset: Int, contentType: ContentType?) throws -> [ClipItem]
     func searchClips(query: String, contentType: ContentType?, pinboardID: String?, limit: Int) throws -> [ClipItem]
+    func searchShelfClips(query: String, contentType: ContentType?, pinboardID: String?, limit: Int) throws -> [ClipItem]
+    func fetchClip(id: String) throws -> ClipItem?
     func fetchRepresentations(forItemID itemID: String) throws -> [ClipRepresentation]
     func loadRepresentationData(_ representation: ClipRepresentation) throws -> Data?
     func thumbnailURL(for relativePath: String) -> URL
@@ -94,6 +96,7 @@ public protocol ClipStorageProtocol: Sendable {
 
     // Deduplication Management
     func rebuildDedupKeys(policy: DeduplicationPolicy) throws
+    func rebuildMissingDedupKeys(policy: DeduplicationPolicy) throws
     func scanDuplicates(policy: DeduplicationPolicy) throws -> DuplicateScanReport
     func mergeDuplicateGroups(_ groups: [DuplicateGroup], keepRicherFormat: Bool) throws -> DuplicateCleanupReport
     func deduplicateHistory(policy: DeduplicationPolicy) throws -> DuplicateCleanupReport
@@ -105,6 +108,25 @@ public protocol ClipStorageProtocol: Sendable {
     func storageStats() throws -> StorageStats
     func exportBackup(to zipURL: URL) throws
     func importBackup(from zipURL: URL) throws -> BackupImportReport
+}
+
+public extension ClipStorageProtocol {
+    func searchShelfClips(
+        query: String,
+        contentType: ContentType?,
+        pinboardID: String?,
+        limit: Int
+    ) throws -> [ClipItem] {
+        try searchClips(query: query, contentType: contentType, pinboardID: pinboardID, limit: limit)
+    }
+
+    func fetchClip(id: String) throws -> ClipItem? {
+        nil
+    }
+
+    func rebuildMissingDedupKeys(policy: DeduplicationPolicy) throws {
+        try rebuildDedupKeys(policy: policy)
+    }
 }
 
 /// Phase 2: Local Vision OCR service protocol

@@ -72,9 +72,13 @@ public final class ShelfWindowController: NSObject {
     private let collectionView = NSCollectionView()
 
     private var pinboards: [Pinboard] = []
+    private var hasLoadedPinboards: Bool = false
     private var selectedPinboardID: String? = nil
     private var selectedContentType: ContentType? = nil
     private var searchQuery: String = ""
+    private var searchDebounceWorkItem: DispatchWorkItem?
+    private var searchGeneration: UInt64 = 0
+    private static let searchQueue = DispatchQueue(label: "com.clio.shelf.search", qos: .userInitiated)
 
     private var items: [ClipItem] = []
     private var pinnedBoardByItemID: [String: Pinboard] = [:]
@@ -596,6 +600,10 @@ public final class ShelfWindowController: NSObject {
 
     /// Resets transient panel state so every open lands cleanly in "剪贴板历史".
     public func resetStateForOpen() {
+        searchDebounceWorkItem?.cancel()
+        searchDebounceWorkItem = nil
+        searchGeneration &+= 1
+
         selectedPinboardID = nil
         selectedContentType = nil
         activeFilterGlass.isHidden = true
@@ -620,7 +628,7 @@ public final class ShelfWindowController: NSObject {
         resetStateForOpen()
         reloadPinboards()
         // Default to the 2nd item (index 1) on every open, while keeping viewport anchored at the very start (1st card fully visible on left)
-        reloadItems()
+        reloadItems(scrollSelectionToVisible: false)
         if !items.isEmpty {
             let targetIdx = items.count >= 2 ? 1 : 0
             selectItem(at: targetIdx, scrollToVisible: false, animated: false)
@@ -725,21 +733,86 @@ public final class ShelfWindowController: NSObject {
     }
 
     private func reloadPinboards() {
-        pinboards = (try? storage.fetchPinboards()) ?? []
-        pinboardTabBar.reload(pinboards: pinboards, selectedPinboardID: selectedPinboardID)
+        let fetched = (try? storage.fetchPinboards()) ?? []
+        let changed = !hasLoadedPinboards || fetched != pinboards
+        pinboards = fetched
+        hasLoadedPinboards = true
+        if changed {
+            pinboardTabBar.reload(pinboards: pinboards, selectedPinboardID: selectedPinboardID)
+        } else {
+            pinboardTabBar.updateSelection(selectedPinboardID: selectedPinboardID, animated: false)
+        }
     }
 
-    public func reloadItems() {
+    public func reloadItems(scrollSelectionToVisible: Bool = true) {
+        searchDebounceWorkItem?.cancel()
+        searchDebounceWorkItem = nil
+        searchGeneration &+= 1
+
+        let fetchedItems: [ClipItem]
         do {
-            items = try storage.searchClips(
+            fetchedItems = try storage.searchShelfClips(
                 query: searchQuery,
                 contentType: selectedContentType,
                 pinboardID: selectedPinboardID,
                 limit: 200
             )
         } catch {
-            items = []
+            fetchedItems = []
         }
+
+        let boardsByItemID: [String: Set<String>]
+        if selectedPinboardID == nil, !pinboards.isEmpty, !fetchedItems.isEmpty {
+            boardsByItemID = (try? storage.pinboardIDsByItemID(forItemIDs: fetchedItems.map(\.id))) ?? [:]
+        } else {
+            boardsByItemID = [:]
+        }
+
+        applyLoadedItems(fetchedItems, boardsByItemID: boardsByItemID, scrollSelectionToVisible: scrollSelectionToVisible)
+    }
+
+    private func scheduleSearchReload() {
+        searchDebounceWorkItem?.cancel()
+        searchGeneration &+= 1
+        let generation = searchGeneration
+        let query = searchQuery
+        let contentType = selectedContentType
+        let pinboardID = selectedPinboardID
+        let shouldFetchPinboardLinks = (pinboardID == nil && !pinboards.isEmpty)
+        let storageRef = self.storage
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let controller = self else { return }
+            Self.searchQueue.async { [weak controller] in
+                let fetchedItems = (try? storageRef.searchShelfClips(
+                    query: query,
+                    contentType: contentType,
+                    pinboardID: pinboardID,
+                    limit: 200
+                )) ?? []
+                let boardsByItemID: [String: Set<String>] = (shouldFetchPinboardLinks && !fetchedItems.isEmpty)
+                    ? ((try? storageRef.pinboardIDsByItemID(forItemIDs: fetchedItems.map(\.id))) ?? [:])
+                    : [:]
+                Task { @MainActor [weak controller] in
+                    guard let controller, controller.searchGeneration == generation else { return }
+                    controller.applyLoadedItems(fetchedItems, boardsByItemID: boardsByItemID, scrollSelectionToVisible: true)
+                }
+            }
+        }
+        searchDebounceWorkItem = work
+        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            work.perform()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60), execute: work)
+        }
+    }
+
+    private func applyLoadedItems(
+        _ fetchedItems: [ClipItem],
+        boardsByItemID: [String: Set<String>],
+        scrollSelectionToVisible: Bool
+    ) {
+        items = fetchedItems
 
         pinnedBoardByItemID.removeAll(keepingCapacity: true)
         if let activeID = selectedPinboardID,
@@ -748,7 +821,6 @@ public final class ShelfWindowController: NSObject {
                 pinnedBoardByItemID[item.id] = activeBoard
             }
         } else if !pinboards.isEmpty {
-            let boardsByItemID = (try? storage.pinboardIDsByItemID(forItemIDs: items.map(\.id))) ?? [:]
             for item in items {
                 if let ids = boardsByItemID[item.id], !ids.isEmpty,
                    let board = pinboards.first(where: { ids.contains($0.id) }) {
@@ -762,7 +834,7 @@ public final class ShelfWindowController: NSObject {
 
         if !items.isEmpty {
             selectedIndex = min(max(selectedIndex, 0), items.count - 1)
-            selectItem(at: selectedIndex, scrollToVisible: true, animated: false)
+            selectItem(at: selectedIndex, scrollToVisible: scrollSelectionToVisible, animated: false)
         }
     }
 
@@ -1147,8 +1219,9 @@ public final class ShelfWindowController: NSObject {
     }
 
     @objc private func ctxCopyOCRText(_ sender: NSMenuItem) {
-        guard sender.tag >= 0, sender.tag < items.count,
-              let ocr = items[sender.tag].ocrText, !ocr.isEmpty else { return }
+        guard sender.tag >= 0, sender.tag < items.count else { return }
+        let item = items[sender.tag]
+        guard let ocr = (try? storage.fetchClip(id: item.id))?.ocrText ?? item.ocrText, !ocr.isEmpty else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(ocr, forType: .string)
@@ -1230,7 +1303,7 @@ public final class ShelfWindowController: NSObject {
 
         let textView = NSTextView(frame: scroll.bounds)
         textView.font = .systemFont(ofSize: 13)
-        textView.string = item.plainText ?? item.title
+        textView.string = (try? storage.fetchClip(id: item.id))?.plainText ?? item.plainText ?? item.title
         textView.isRichText = false
         scroll.documentView = textView
 
@@ -1309,7 +1382,7 @@ extension ShelfWindowController: NSSearchFieldDelegate {
     public func controlTextDidChange(_ obj: Notification) {
         searchQuery = searchField.stringValue
         selectedIndex = 0
-        reloadItems()
+        scheduleSearchReload()
     }
 }
 
