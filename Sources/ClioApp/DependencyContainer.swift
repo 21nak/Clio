@@ -10,6 +10,7 @@ import os
 @MainActor
 final class DependencyContainer {
     private static let logger = Logger(subsystem: "com.clio.app", category: "App")
+    private nonisolated static let lastRebuiltDedupPolicyKey = "com.clio.lastRebuiltDedupPolicy.v1"
     let settingsStore: SettingsStore
     let storage: DatabaseManager
     let privacyGuard: PrivacyGuard
@@ -142,8 +143,12 @@ final class DependencyContainer {
                 self.updater.setEnabled(self.settingsStore.current.automaticUpdates)
                 if self.activeDeduplicationPolicy != newDedupPolicy {
                     self.activeDeduplicationPolicy = newDedupPolicy
+                    let policyData = try? JSONEncoder().encode(newDedupPolicy)
                     DispatchQueue.global(qos: .utility).async {
-                        try? storageRef.rebuildDedupKeys(policy: newDedupPolicy)
+                        if (try? storageRef.rebuildDedupKeys(policy: newDedupPolicy)) != nil,
+                           let policyData {
+                            UserDefaults.standard.set(policyData, forKey: Self.lastRebuiltDedupPolicyKey)
+                        }
                     }
                 }
                 guard self.registeredHotKey != newHotKey else { return }
@@ -188,9 +193,20 @@ final class DependencyContainer {
 
         let storageRef = self.storage
         let initialDedupPolicy = settingsStore.current.deduplicationPolicy
+        let currentPolicyData = try? JSONEncoder().encode(initialDedupPolicy)
+        let lastPolicy = UserDefaults.standard.data(forKey: Self.lastRebuiltDedupPolicyKey)
+            .flatMap { try? JSONDecoder().decode(DeduplicationPolicy.self, from: $0) }
+        let needsFullDedupRebuild = (lastPolicy != initialDedupPolicy)
         DispatchQueue.global(qos: .background).async {
             _ = try? storageRef.compactLegacyStorage()
-            try? storageRef.rebuildDedupKeys(policy: initialDedupPolicy)
+            if needsFullDedupRebuild {
+                if (try? storageRef.rebuildDedupKeys(policy: initialDedupPolicy)) != nil,
+                   let currentPolicyData {
+                    UserDefaults.standard.set(currentPolicyData, forKey: Self.lastRebuiltDedupPolicyKey)
+                }
+            } else {
+                try? storageRef.rebuildMissingDedupKeys(policy: initialDedupPolicy)
+            }
         }
 
         runRetentionGC()

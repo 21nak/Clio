@@ -81,7 +81,6 @@ final class SettingsViewModel: ObservableObject {
         self.keepRicherFormatOnMerge = s.deduplicationPolicy.keepRicherFormatOnMerge
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
         self.isAccessibilityTrusted = PasteExecutor.isAccessibilityTrusted(prompt: false)
-        refreshDeduplicationState()
     }
 
     func saveGeneralSettings() {

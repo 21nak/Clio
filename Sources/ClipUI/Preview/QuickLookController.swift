@@ -122,7 +122,7 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
         }
 
         // 4. Plain text / code / link / color
-        let content = item.plainText ?? item.title
+        let content = (try? storage.fetchClip(id: item.id))?.plainText ?? item.plainText ?? item.title
         let fileURL = tempDir.appendingPathComponent("\(item.id).txt")
         if (try? Data(content.utf8).write(to: fileURL, options: .atomic)) != nil {
             tempFileURL = fileURL

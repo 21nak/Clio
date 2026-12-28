@@ -63,8 +63,18 @@ public final class BlobStore: Sendable {
         for subdir in subdirs {
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: subdir.path, isDirectory: &isDir), isDir.boolValue else { continue }
-            let files = try fm.contentsOfDirectory(at: subdir, includingPropertiesForKeys: nil)
+            let files = try fm.contentsOfDirectory(
+                at: subdir,
+                includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]
+            )
             for file in files where file.pathExtension == "bin" {
+                let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+                guard values?.isRegularFile == true, (values?.fileSize ?? 0) >= 1024 else { continue }
+                guard let header = Self.readFileHeader(at: file, maxBytes: Self.headerSize),
+                      !Self.isCompressedEnvelope(header),
+                      !Self.isAlreadyCompressedFormat(header) else {
+                    continue
+                }
                 guard let raw = try? Data(contentsOf: file), !Self.isCompressedEnvelope(raw) else { continue }
                 let encoded = Self.encodeForStorage(raw)
                 if Self.isCompressedEnvelope(encoded), encoded.count < raw.count {
@@ -75,6 +85,12 @@ public final class BlobStore: Sendable {
             }
         }
         return (compressedCount, savedBytes)
+    }
+
+    private static func readFileHeader(at url: URL, maxBytes: Int) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        return try? handle.read(upToCount: maxBytes)
     }
 
     public static func isCompressedEnvelope(_ data: Data) -> Bool {
@@ -151,6 +167,20 @@ public final class BlobStore: Sendable {
         try FileManager.default.createDirectory(at: thumbnailsDirectory, withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
         return filename
+    }
+
+    public func deleteBlob(hash: String) {
+        let url = blobURL(for: hash)
+        try? FileManager.default.removeItem(at: url)
+        let subdir = url.deletingLastPathComponent()
+        if let remaining = try? FileManager.default.contentsOfDirectory(at: subdir, includingPropertiesForKeys: nil),
+           remaining.isEmpty {
+            try? FileManager.default.removeItem(at: subdir)
+        }
+    }
+
+    public func deleteThumbnail(relativePath: String) {
+        try? FileManager.default.removeItem(at: thumbnailURL(for: relativePath))
     }
 
     public func deleteBlobs(excluding referencedHashes: Set<String>) throws -> Int {

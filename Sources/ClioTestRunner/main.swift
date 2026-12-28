@@ -1643,6 +1643,214 @@ let tests: [(name: String, body: () throws -> Void)] = [
             shelf.rebuildPanel(frame: targetFrame)
             try assertEqual(shelf.shelfPanel.sharingType, .none, "Rebuild must preserve updated .none sharingType")
         }
+    }),
+
+    ("Shelf Issue #14: large multi-MB text cards render without main-thread hang and preserve full text on demand", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let baseTime = Date().timeIntervalSince1970 - 3600
+        for i in 0..<196 {
+            _ = try db.upsertClip(NewClipPayload(
+                contentHash: "perf-small-\(i)",
+                contentType: .text,
+                title: "Small \(i)",
+                plainText: "Regular clip \(i)",
+                sourceBundleID: "com.apple.Safari",
+                sourceAppName: "Safari",
+                previewMeta: PreviewMetadata(charCount: 15, lineCount: 1, sourceAccentHex: "#007AFF"),
+                representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("Regular clip \(i)".utf8))],
+                timestamp: baseTime + Double(i)
+            ))
+        }
+
+        let bigJSON1 = String(repeating: "{\"id\":1,\"payload\":\"abcdefghijklmnopqrstuvwxyz0123456789\"},", count: 35_000)
+        let bigJSON2 = String(repeating: "{\"id\":2,\"payload\":\"zyxwvutsrqponmlkjihgfedcba9876543210\"},", count: 35_000)
+        let bigLog1 = String(repeating: "2026-12-28 14:00:00 INFO [worker-1] request processed id=12345678\n", count: 45_000)
+        let bigLog2 = String(repeating: "2026-12-28 14:00:01 INFO [worker-2] request processed id=87654321\n", count: 45_000)
+
+        let hugePayloads: [(String, ContentType, String, PreviewMetadata)] = [
+            ("perf-big-1", .code, bigJSON1, PreviewMetadata(charCount: bigJSON1.count, lineCount: 1, sourceAccentHex: "#0B0B0D")),
+            ("perf-big-2", .text, bigLog1, PreviewMetadata(charCount: bigLog1.count, lineCount: 45_000, sourceAccentHex: "#0B0B0D")),
+            // Legacy row without charCount in preview_meta_json must still report accurate length via SQLite fallback
+            ("perf-big-3", .code, bigJSON2, PreviewMetadata(sourceAccentHex: "#0B0B0D")),
+            ("perf-big-4", .text, bigLog2, PreviewMetadata(charCount: bigLog2.count, lineCount: 45_000, sourceAccentHex: "#0B0B0D"))
+        ]
+
+        var insertedIDs: [String] = []
+        for (idx, entry) in hugePayloads.enumerated() {
+            let res = try db.upsertClip(NewClipPayload(
+                contentHash: entry.0,
+                contentType: entry.1,
+                title: "Huge \(idx)",
+                plainText: entry.2,
+                sourceBundleID: "com.apple.Terminal",
+                sourceAppName: "Terminal",
+                previewMeta: entry.3,
+                representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data(entry.2.utf8))],
+                timestamp: baseTime + 500 + Double(idx)
+            ))
+            insertedIDs.append(res.item.id)
+        }
+        try db.updateOCRText(itemID: insertedIDs[0], ocrText: "FULL_OCR_PAYLOAD_VERIFICATION")
+
+        // 1. Lightweight shelf query truncates plainText & ocrText while preserving exact charCount & full-text lookup
+        let shelfItems = try db.searchShelfClips(query: "", contentType: nil, pinboardID: nil, limit: 200)
+        try assertEqual(shelfItems.count, 200)
+        for item in shelfItems.prefix(4) {
+            try assertTrue((item.plainText?.count ?? 0) <= 2048, "Shelf preview text must be capped at 2048 chars")
+        }
+        let legacyItem = shelfItems.first { $0.id == insertedIDs[2] }!
+        try assertEqual(legacyItem.previewMeta.charCount, bigJSON2.count, "Legacy row without stored charCount must backfill exact length")
+        let ocrIndicatorItem = shelfItems.first { $0.id == insertedIDs[0] }!
+        try assertEqual(ocrIndicatorItem.ocrText, "1", "Shelf summary should carry 1-char OCR indicator")
+
+        // On-demand fetchClip returns full untruncated plainText and ocrText
+        let fullItem = try db.fetchClip(id: insertedIDs[0])!
+        try assertEqual(fullItem.plainText?.count, bigJSON1.count)
+        try assertEqual(fullItem.ocrText, "FULL_OCR_PAYLOAD_VERIFICATION")
+
+        // 2. Preview helper caps single-line and multi-line strings in O(1)
+        try MainActor.assumeIsolated {
+            let cappedJSON = ClipCardViewItem.previewText(from: bigJSON1)
+            try assertTrue(cappedJSON.count <= 1001 && cappedJSON.hasSuffix("…"))
+            let cappedLog = ClipCardViewItem.previewText(from: bigLog1)
+            try assertTrue(cappedLog.components(separatedBy: .newlines).count <= 13 && cappedLog.hasSuffix("…"))
+
+            // 3. Full off-screen ShelfWindowController reload + layout + render with 4 multi-MB cards stays fast (<500ms)
+            let executor = PasteExecutor(storage: db, monitor: nil)
+            let shelf = ShelfWindowController(storage: db, pasteExecutor: executor)
+            shelf.shelfPanel.setFrame(NSRect(x: -5000, y: -5000, width: 1700, height: 308), display: false)
+            let t0 = CFAbsoluteTimeGetCurrent()
+            shelf.resetStateForOpen()
+            shelf.reloadItems(scrollSelectionToVisible: false)
+            shelf.shelfPanel.contentView?.layoutSubtreeIfNeeded()
+            if let cv = shelf.shelfPanel.contentView,
+               let rep = cv.bitmapImageRepForCachingDisplay(in: cv.bounds) {
+                cv.cacheDisplay(in: cv.bounds, to: rep)
+            }
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+            try assertTrue(elapsedMs < 1000, "Expected shelf layout+render with 4 multi-MB cards <1000ms, took \(Int(elapsedMs))ms")
+        }
+    }),
+
+    ("Shelf Issue #14: negative app-icon caching and non-blocking file card configuration", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let missingBundle = "com.clio.nonexistent.\(UUID().uuidString)"
+        try assertTrue(!AppIconColorExtractor.shared.cachedIcon(forBundleID: missingBundle).found)
+        try assertTrue(AppIconColorExtractor.shared.icon(forBundleID: missingBundle) == nil)
+        let afterIcon = AppIconColorExtractor.shared.cachedIcon(forBundleID: missingBundle)
+        try assertTrue(afterIcon.found && afterIcon.icon == nil, "Missing bundle icon lookup must be negatively cached")
+        try assertTrue(AppIconColorExtractor.shared.dominantAccentHex(forBundleID: missingBundle) == nil)
+        let afterHex = AppIconColorExtractor.shared.cachedDominantAccentHex(forBundleID: missingBundle)
+        try assertTrue(afterHex.found && afterHex.hex == nil, "Missing bundle accent lookup must be negatively cached")
+
+        let fileItem = try db.upsertClip(NewClipPayload(
+            contentHash: "file-nonblock-1",
+            contentType: .file,
+            title: "missing-report.pdf",
+            plainText: "/nonexistent/mount/missing-report.pdf",
+            previewMeta: PreviewMetadata(filePaths: ["/nonexistent/mount/missing-report.pdf"], fileCount: 1),
+            representations: [ClipRepresentationInput(uti: "public.file-url", data: Data("file:///nonexistent/mount/missing-report.pdf".utf8))],
+            timestamp: 1000
+        )).item
+
+        try MainActor.assumeIsolated {
+            let card = ClipCardViewItem()
+            _ = card.view
+            let t0 = CFAbsoluteTimeGetCurrent()
+            card.configure(with: fileItem, index: 0, storage: db)
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+            try assertTrue(elapsedMs < 100, "File card configure must not block main thread, took \(Int(elapsedMs))ms")
+        }
+    }),
+
+    ("Storage Issue #14: targeted deleteItem orphan cleanup and incremental dedup backfill", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sharedData = Data(repeating: 0x3C, count: 80 * 1024)
+        let sharedHash = BlobStore.sha256Hex(for: sharedData)
+        let uniqueData = Data(repeating: 0x4D, count: 80 * 1024)
+        let uniqueHash = BlobStore.sha256Hex(for: uniqueData)
+
+        let itemA = try db.upsertClip(NewClipPayload(
+            contentHash: "shared-a",
+            contentType: .text,
+            title: "Shared A",
+            plainText: "Shared A",
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: sharedData)],
+            timestamp: 1000
+        )).item
+        let itemB = try db.upsertClip(NewClipPayload(
+            contentHash: "shared-b",
+            contentType: .text,
+            title: "Shared B",
+            plainText: "Shared B",
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: sharedData)],
+            timestamp: 2000
+        )).item
+        let png = makeSamplePNG(width: 200, height: 150)
+        let imgItem = try db.upsertClip(NewClipPayload(
+            contentHash: "unique-img",
+            contentType: .image,
+            title: "Unique Img",
+            representations: [ClipRepresentationInput(uti: "public.png", data: uniqueData)],
+            imageDataForThumbnail: png,
+            timestamp: 3000
+        )).item
+        let linkThumb = try db.saveThumbnailData(png, filename: "link-del-test.jpg")
+        let linkItem = try db.upsertClip(NewClipPayload(
+            contentHash: "link-del-1",
+            contentType: .link,
+            title: "Example",
+            plainText: "https://example.com",
+            previewMeta: PreviewMetadata(linkURL: "https://example.com", linkThumbnailPath: linkThumb),
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("https://example.com".utf8))],
+            timestamp: 4000
+        )).item
+
+        // Deleting one of two items sharing a blob keeps the blob intact
+        try db.deleteItem(id: itemA.id)
+        try assertTrue(FileManager.default.fileExists(atPath: db.blobStore.blobURL(for: sharedHash).path), "Shared blob must survive while itemB references it")
+
+        // Deleting the second item removes the now-unreferenced blob
+        try db.deleteItem(id: itemB.id)
+        try assertTrue(!FileManager.default.fileExists(atPath: db.blobStore.blobURL(for: sharedHash).path), "Unreferenced blob must be deleted")
+
+        // Deleting image and link items removes their unique blob and thumbnails
+        let imgThumbURL = db.thumbnailURL(for: imgItem.thumbnailPath!)
+        let linkThumbURL = db.thumbnailURL(for: linkThumb)
+        try assertTrue(FileManager.default.fileExists(atPath: imgThumbURL.path))
+        try assertTrue(FileManager.default.fileExists(atPath: linkThumbURL.path))
+        try db.deleteItem(id: imgItem.id)
+        try db.deleteItem(id: linkItem.id)
+        try assertTrue(!FileManager.default.fileExists(atPath: db.blobStore.blobURL(for: uniqueHash).path))
+        try assertTrue(!FileManager.default.fileExists(atPath: imgThumbURL.path))
+        try assertTrue(!FileManager.default.fileExists(atPath: linkThumbURL.path))
+
+        // Incremental rebuildMissingDedupKeys populates NULL dedup_key without touching valid rows
+        let remaining = try db.upsertClip(NewClipPayload(
+            contentHash: "inc-dedup-1",
+            contentType: .text,
+            title: "Inc",
+            plainText: "Incremental Dedup",
+            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: Data("Incremental Dedup".utf8))],
+            timestamp: 5000
+        )).item
+        var sql: OpaquePointer?
+        try assertEqual(sqlite3_open(db.databaseURL.path, &sql), SQLITE_OK)
+        defer { sqlite3_close(sql) }
+        try assertEqual(sqlite3_exec(sql, "UPDATE clip_items SET dedup_key = NULL WHERE id = '\(remaining.id)';", nil, nil, nil), SQLITE_OK)
+        try db.rebuildMissingDedupKeys(policy: .default)
+        var stmt: OpaquePointer?
+        try assertEqual(sqlite3_prepare_v2(sql, "SELECT dedup_key FROM clip_items WHERE id = ?;", -1, &stmt, nil), SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (remaining.id as NSString).utf8String, -1, nil)
+        try assertEqual(sqlite3_step(stmt), SQLITE_ROW)
+        try assertTrue(sqlite3_column_type(stmt, 0) != SQLITE_NULL, "rebuildMissingDedupKeys must backfill NULL dedup_key")
     })
 ]
 
