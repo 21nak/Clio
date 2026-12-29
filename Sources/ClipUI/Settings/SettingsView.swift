@@ -493,6 +493,18 @@ private struct SettingsCard<Content: View>: View {
         self.content = content()
     }
 
+    private var cardFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.065) : Color.white.opacity(0.82)
+    }
+
+    private var cardStroke: Color {
+        colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.07)
+    }
+
+    private var cardShadow: Color {
+        Color.black.opacity(colorScheme == .dark ? 0.20 : 0.04)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let title {
@@ -518,13 +530,13 @@ private struct SettingsCard<Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(colorScheme == .dark ? Color.white.opacity(0.065) : Color.white.opacity(0.82))
+                .fill(cardFill)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.07), lineWidth: 1)
+                .strokeBorder(cardStroke, lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.20 : 0.04), radius: 6, y: 2)
+        .shadow(color: cardShadow, radius: 6, y: 2)
     }
 }
 

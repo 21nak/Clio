@@ -1851,6 +1851,49 @@ let tests: [(name: String, body: () throws -> Void)] = [
         sqlite3_bind_text(stmt, 1, (remaining.id as NSString).utf8String, -1, nil)
         try assertEqual(sqlite3_step(stmt), SQLITE_ROW)
         try assertTrue(sqlite3_column_type(stmt, 0) != SQLITE_NULL, "rebuildMissingDedupKeys must backfill NULL dedup_key")
+    }),
+
+    ("ShelfWindowController: expanded type filter bar sits left of search icon and toggles cleanly", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try MainActor.assumeIsolated {
+            let executor = PasteExecutor(storage: db, monitor: nil)
+            let shelf = ShelfWindowController(storage: db, pasteExecutor: executor)
+
+            // Filter bar must expose the 6 content types in order
+            try assertEqual(
+                shelf.typeFilterBar.filterTypes,
+                [.text, .image, .link, .file, .color, .code]
+            )
+
+            // Filter bar must be positioned strictly to the left of the search icon
+            let arranged = shelf.toolbarArrangedViews
+            guard let filterIdx = arranged.firstIndex(where: { $0 === shelf.typeFilterBar }),
+                  let searchIdx = arranged.firstIndex(where: { $0 === shelf.searchIconButton }) else {
+                throw AssertionError(message: "Expected typeFilterBar and searchIconButton in toolbar")
+            }
+            try assertTrue(filterIdx < searchIdx, "typeFilterBar must be placed left of searchIconButton")
+
+            // Clicking selects, switching updates, clicking active toggles off, reset clears
+            shelf.typeFilterBar.simulateClick(on: .image)
+            try assertEqual(shelf.currentContentTypeFilter, .image)
+            try assertEqual(shelf.typeFilterBar.selectedContentType, .image)
+
+            shelf.typeFilterBar.simulateClick(on: .code)
+            try assertEqual(shelf.currentContentTypeFilter, .code)
+            try assertEqual(shelf.typeFilterBar.selectedContentType, .code)
+
+            shelf.typeFilterBar.simulateClick(on: .code)
+            try assertEqual(shelf.currentContentTypeFilter, nil)
+            try assertEqual(shelf.typeFilterBar.selectedContentType, nil)
+
+            shelf.setContentTypeFilter(.file)
+            try assertEqual(shelf.typeFilterBar.selectedContentType, .file)
+            shelf.resetStateForOpen()
+            try assertEqual(shelf.currentContentTypeFilter, nil)
+            try assertEqual(shelf.typeFilterBar.selectedContentType, nil)
+        }
     })
 ]
 
