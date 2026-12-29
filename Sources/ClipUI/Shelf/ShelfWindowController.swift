@@ -43,6 +43,9 @@ public final class ShelfWindowController: NSObject {
     private let topBarView = NSView()
     private let centerToolbarStack = NSStackView()
 
+    private let contentTypeFilterBar = ContentTypeFilterBarView()
+    private let filterSearchDivider = ToolbarHairlineDivider()
+
     private let searchButton = GlassIconButton(
         symbolName: "magnifyingglass",
         pointSize: 14,
@@ -55,8 +58,6 @@ public final class ShelfWindowController: NSObject {
     private var searchWidthConstraint: NSLayoutConstraint?
     private var isSearchExpanded: Bool = false
 
-    private let activeFilterGlass = GlassSurfaceView(variant: .interactiveControl, cornerRadius: 12)
-    private let activeFilterChip = NSButton()
     private let pinboardTabBar = PinboardTabBarView()
     private let moreButton = GlassIconButton(
         symbolName: "ellipsis",
@@ -100,6 +101,9 @@ public final class ShelfWindowController: NSObject {
     public var isVisible: Bool { panel.isVisible }
     package var shelfPanel: ShelfPanel { panel }
     package var isPendingPanelRebuild: Bool { needsPanelRebuild }
+    package var typeFilterBar: ContentTypeFilterBarView { contentTypeFilterBar }
+    package var searchIconButton: NSView { searchButton }
+    package var toolbarArrangedViews: [NSView] { centerToolbarStack.arrangedSubviews }
 
     public init(storage: any ClipStorageProtocol, pasteExecutor: PasteExecutor) {
         self.storage = storage
@@ -153,9 +157,14 @@ public final class ShelfWindowController: NSObject {
         centerToolbarStack.translatesAutoresizingMaskIntoConstraints = false
         topBarView.addSubview(centerToolbarStack)
 
+        contentTypeFilterBar.onSelectContentType = { [weak self] type in
+            self?.setContentTypeFilter(type)
+        }
+
         searchButton.onClick = { [weak self] in
             self?.handleSearchButtonClicked()
         }
+        searchButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         // Expandable Liquid Glass search pill
         searchField.placeholderString = "搜索正文 / OCR / App"
@@ -182,27 +191,10 @@ public final class ShelfWindowController: NSObject {
         wConstraint.isActive = true
         searchWidthConstraint = wConstraint
 
-        // Active filter chip inside Liquid Glass pill (hidden when "全部")
-        activeFilterChip.bezelStyle = .inline
-        activeFilterChip.isBordered = false
-        activeFilterChip.font = .systemFont(ofSize: 11.5, weight: .semibold)
-        activeFilterChip.contentTintColor = .controlAccentColor
-        activeFilterChip.target = self
-        activeFilterChip.action = #selector(handleClearFilterChip)
-        activeFilterChip.translatesAutoresizingMaskIntoConstraints = false
-        activeFilterGlass.contentContainer.addSubview(activeFilterChip)
-        activeFilterGlass.isHidden = true
-
-        NSLayoutConstraint.activate([
-            activeFilterChip.leadingAnchor.constraint(equalTo: activeFilterGlass.contentContainer.leadingAnchor, constant: 10),
-            activeFilterChip.trailingAnchor.constraint(equalTo: activeFilterGlass.contentContainer.trailingAnchor, constant: -10),
-            activeFilterChip.centerYAnchor.constraint(equalTo: activeFilterGlass.contentContainer.centerYAnchor),
-            activeFilterGlass.heightAnchor.constraint(equalToConstant: 24)
-        ])
-
+        centerToolbarStack.addArrangedSubview(contentTypeFilterBar)
+        centerToolbarStack.addArrangedSubview(filterSearchDivider)
         centerToolbarStack.addArrangedSubview(searchButton)
         centerToolbarStack.addArrangedSubview(searchPillGlass)
-        centerToolbarStack.addArrangedSubview(activeFilterGlass)
         centerToolbarStack.addArrangedSubview(pinboardTabBar)
 
         moreButton.onClick = { [weak self] in
@@ -243,6 +235,9 @@ public final class ShelfWindowController: NSObject {
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(emptyLabel)
 
+        let centerToolbarCenterX = centerToolbarStack.centerXAnchor.constraint(equalTo: topBarView.centerXAnchor)
+        centerToolbarCenterX.priority = .defaultHigh
+
         NSLayoutConstraint.activate([
             toolbarGlassHost.topAnchor.constraint(equalTo: container.topAnchor, constant: 4),
             toolbarGlassHost.leadingAnchor.constraint(equalTo: container.leadingAnchor),
@@ -254,9 +249,9 @@ public final class ShelfWindowController: NSObject {
             topBarView.leadingAnchor.constraint(equalTo: toolbarGlassHost.contentContainer.leadingAnchor),
             topBarView.trailingAnchor.constraint(equalTo: toolbarGlassHost.contentContainer.trailingAnchor),
 
-            centerToolbarStack.centerXAnchor.constraint(equalTo: topBarView.centerXAnchor),
+            centerToolbarCenterX,
             centerToolbarStack.centerYAnchor.constraint(equalTo: topBarView.centerYAnchor),
-            centerToolbarStack.leadingAnchor.constraint(greaterThanOrEqualTo: topBarView.leadingAnchor, constant: 20),
+            centerToolbarStack.leadingAnchor.constraint(greaterThanOrEqualTo: topBarView.leadingAnchor, constant: 18),
             centerToolbarStack.trailingAnchor.constraint(lessThanOrEqualTo: moreButton.leadingAnchor, constant: -12),
 
             moreButton.trailingAnchor.constraint(equalTo: topBarView.trailingAnchor, constant: -18),
@@ -477,20 +472,11 @@ public final class ShelfWindowController: NSObject {
         })
     }
 
-    // MARK: - More Menu ("•••") & Active Filter Chip
-
-    @objc private func handleClearFilterChip() {
-        setContentTypeFilter(nil)
-    }
+    // MARK: - More Menu ("•••") & Content Type Filter
 
     public func setContentTypeFilter(_ type: ContentType?) {
         selectedContentType = type
-        if let type {
-            activeFilterChip.title = "\(type.displayName) ×"
-            activeFilterGlass.isHidden = false
-        } else {
-            activeFilterGlass.isHidden = true
-        }
+        contentTypeFilterBar.updateSelection(selectedType: type, animated: true)
         selectedIndex = 0
         reloadItems()
     }
@@ -509,15 +495,8 @@ public final class ShelfWindowController: NSObject {
         header.isEnabled = false
         menu.addItem(header)
 
-        let filterOptions: [(title: String, type: ContentType?)] = [
-            ("全部内容", nil),
-            ("文本", .text),
-            ("图片", .image),
-            ("链接", .link),
-            ("文件", .file),
-            ("颜色", .color),
-            ("代码", .code)
-        ]
+        let filterOptions: [(title: String, type: ContentType?)] =
+            [("全部内容", nil)] + ContentTypeFilterBarView.filterOptions.map { ($0.title, Optional($0.type)) }
 
         for opt in filterOptions {
             let item = NSMenuItem(title: opt.title, action: #selector(handleMenuFilter(_:)), keyEquivalent: "")
@@ -606,7 +585,7 @@ public final class ShelfWindowController: NSObject {
 
         selectedPinboardID = nil
         selectedContentType = nil
-        activeFilterGlass.isHidden = true
+        contentTypeFilterBar.updateSelection(selectedType: nil, animated: false)
 
         searchQuery = ""
         searchField.stringValue = ""
